@@ -4,6 +4,9 @@ This library is compatible with Go 1.11+
 
 Please refer to [`CHANGELOG.md`](CHANGELOG.md) if you encounter breaking changes.
 
+The [direct ClickHouse pilot](usage/clickhouse/README.md) ingests immutable GCS
+Parquet files through a dedicated CloudEvent handler and bulk insert worker.
+
 - [Motivation](#motivation)
 - [Introduction](#introduction)
 - [Tail Service](tail/README.md)
