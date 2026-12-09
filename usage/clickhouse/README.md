@@ -28,9 +28,9 @@ Deploy this repository's `ClickHouseTail` CloudEvent entry point for a dedicated
    go run -mod=mod ./cmd/bqclickhouse -workers 2 -verifiers 1
    ```
 
-The worker closes a batch on file count, bytes or elapsed age. For an append feed, the example caps batches at 250 files and 512 MiB of source objects. Age is based on admission time and is evaluated even if arrivals stop. The SQL reads a bounded exact filename list through `gcs()`. One object larger than the byte cap becomes a held singleton. Empty Parquet files produce no audit path and cause the batch to be held. Feed onboarding should verify that the producer emits nonempty files and that the source schema matches the configured projection.
+The worker closes a batch on file count, bytes or elapsed age. It selects the oldest ready rule revision. For an append feed, the example caps batches at 250 files and 512 MiB of source objects. Age is based on admission time and is evaluated even if arrivals stop. The SQL reads a bounded exact filename list through `gcs()`. One object larger than the byte cap becomes a held singleton. Empty Parquet files produce no audit path and cause the batch to be held. Feed onboarding should verify that the producer emits nonempty files and that the source schema matches the configured projection.
 
-The CloudEvent admission is asynchronous. The ClickHouse bulk insert uses foreground acknowledgement. After the journal records `written`, the insert worker is free to claim another batch. A bounded verifier checks the expected source paths by batch ID. A verification read error schedules another read. A coverage mismatch holds the batch. `verified` records source coverage. Row-count parity is a separate pilot check.
+The CloudEvent handler returns after durable admission. The ClickHouse bulk insert uses foreground acknowledgement. After the journal records `written`, the insert worker is free to claim another batch. A bounded verifier checks the exact source paths by batch ID and sends the common GCS prefix once. Verification retries back off from 30 seconds to four minutes. A coverage mismatch, an HTTP 401, 403, or 404, or five failed verification reads holds the batch. `verified` records source coverage. Row-count parity is a separate pilot check.
 
 ### Throughput tuning
 
@@ -40,9 +40,9 @@ Sweep the compressed source batch cap independently of the uncompressed ClickHou
 
 ### Switching MergeTree engines and settings
 
-Create and validate a new table, then change `target` and `expected_engine` in YAML. The worker checks the actual local table engine before inserting. A table migration owns engine arguments, sort and partition keys, TTL, and table-level settings. YAML owns the per-insert settings allowlist. For a multi-replica target, use the `insert_quorum` override only after checking replica availability and acknowledgement requirements.
+Create and validate a new table, then change `target` and `expected_engine` in YAML. The append-only pilot accepts `MergeTree` and `ReplicatedMergeTree`. The worker checks the actual local table engine before inserting. A table migration owns engine arguments, sort and partition keys, TTL, and table-level settings. YAML owns the per-insert settings allowlist. For a multi-replica target, use the `insert_quorum` override only after checking replica availability and acknowledgement requirements.
 
-The pilot loads configuration at process startup. For a target cutover, deploy a second handler version behind a disjoint source prefix or drain the old trigger before switching at a controlled boundary. A rolling change on an overlapping prefix can admit a file under either version. Each file's first successful admission pins its configuration. A redelivered event cannot move it between targets. A replacing-engine table is compatible with the writer's INSERT shape, but use it only when source routing, version keys and downstream reads already have the intended replacement semantics. The load test and rollout milestone use an append-only table.
+The pilot loads configuration at process startup. For a target cutover, deploy a second handler version behind a disjoint source prefix or drain the old trigger before switching at a controlled boundary. A rolling change on an overlapping prefix can admit a file under either version. Each file's first successful admission pins its configuration. A redelivered event cannot move it between targets.
 
 ## Inspecting a run
 
@@ -51,7 +51,7 @@ The pilot loads configuration at process startup. For a target cutover, deploy a
 SELECT state, count(*) FROM bqtail_ch_batches GROUP BY state;
 SELECT id, feed, state, submitted_at, written_at, failure
 FROM bqtail_ch_batches
-WHERE state IN ('submitted', 'written', 'held') ORDER BY submitted_at;
+WHERE state IN ('submitted', 'retry_write', 'written', 'held') ORDER BY submitted_at;
 
 -- ClickHouse, on the endpoint pinned by the manifest
 SELECT _source_path, count()
@@ -60,16 +60,18 @@ WHERE _ingest_batch_id = 'bqtail-<id>'
 GROUP BY _source_path ORDER BY _source_path;
 ```
 
-`submitted` is durable before dispatch. A failed writer or a failed acknowledgement update can leave that state. `held` records a validation failure, a coverage mismatch or a potentially partial write. Compare the manifest and target per-file counts and inspect ClickHouse query IDs (batch ID, `-engine`, and `-verify-<lease>`). Confirm the original query is terminal before deciding on repair. Only `written` batches enter the verification queue, and verification leases can recover after worker exit. Legacy `done` rows already passed the old inline coverage check. Keep the journal, source objects, and original target available through reconciliation. The pilot relies on GCS event delivery for discovery.
+`submitted` is durable before dispatch. A forced exit or a failed acknowledgement update can leave that state. A retryable engine lookup failure moves the batch to `retry_write` with backoff from 10 to 80 seconds, then holds it on the fifth failure. The worker reuses the exact manifest and batch ID because the bulk INSERT has yet to be sent. `held` requires operator reconciliation, including when an INSERT might have partially completed. Compare the manifest and target per-file counts and inspect ClickHouse query IDs (batch ID, `-engine`, and `-verify-<lease>`). Confirm the original query is terminal before deciding on repair. Only `written` batches enter the verification queue, and verification leases can recover after worker exit. Legacy `done` rows already passed the old inline coverage check. Keep the journal, source objects, and original target available through reconciliation. The pilot relies on GCS event delivery for discovery.
+
+On SIGTERM, the worker stops claiming batches and lets active writes finish within their existing deadlines. Allow at least the largest configured `max_execution_time` plus 50 seconds of worker termination grace for the preflight, HTTP request, and journal checkpoint. Apply the journal migration before starting the updated worker.
 
 ## Tests
 
 ```bash
 go test -mod=mod ./service/clickhouse ./cmd/bqclickhouse .
 BQTAIL_CH_TEST_DSN='<disposable postgres DSN>' \
-  go test -mod=mod -race ./service/clickhouse -run TestJournalWorker253Files -count=1
+  go test -mod=mod -race ./service/clickhouse -count=1
 ```
 
-The PostgreSQL integration test creates an isolated schema and a local TLS mock of ClickHouse. It checks 253 distinct source objects across two 125-file inserts and a three-file age flush, duplicate and overwrite handling, target pinning across a rule revision, concurrent claims, expired verification leases, write progress while verification is blocked, and retry after a verification HTTP error. A late insert HTTP error holds the batch.
+The PostgreSQL integration tests create isolated schemas and use a local TLS mock of ClickHouse. They check 253 distinct source objects across two 125-file inserts and a three-file age flush, duplicate and overwrite handling, target pinning, ready-revision ordering, concurrent claims, expired verification leases, and write progress while verification is blocked. They also cover retry of a preflight error with the original manifest, shutdown during an active insert, the verification retry limit, and a late insert error that holds a batch.
 
 The local ClickHouse 26.9.27.3 smoke test checked the sample DDL, parsed the named-collection bulk SQL, and loaded 125 generated Parquet files through an exact brace list using the local `file()` reader. It returned 125 rows, 125 distinct source files and the expected sum of 7,750. The real-cluster pilot separately verifies named-collection permissions, GCS object selection, complete row parity and sustained throughput.

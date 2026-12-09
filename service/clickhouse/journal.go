@@ -111,47 +111,56 @@ func (j *Journal) Claim(ctx context.Context, id string) (*Batch, error) {
 	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(104237, 1)`).Scan(&locked); err != nil || !locked {
 		return nil, err
 	}
-	var b Batch
-	b.ID = id
-	var raw []byte
-	var revision, feed string
-	var oldest time.Time
-	var now time.Time
-	err = tx.QueryRowContext(ctx, `SELECT feed,revision,config,received_at,now()
-		FROM bqtail_ch_objects WHERE batch_id IS NULL ORDER BY id LIMIT 1`).Scan(&feed, &revision, &raw, &oldest, &now)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(raw, &b.Config); err != nil {
-		return nil, err
-	}
-	limits := b.Config.ClickHouse.Batch
-	rows, err := tx.QueryContext(ctx, `SELECT id,bucket,name,generation,bytes FROM bqtail_ch_objects
-		WHERE batch_id IS NULL AND feed=$1 AND revision=$2 ORDER BY id LIMIT $3`, feed, revision, limits.MaxFiles+1)
-	if err != nil {
-		return nil, err
-	}
-	var candidates []Object
-	for rows.Next() {
-		var obj Object
-		if err := rows.Scan(&obj.ID, &obj.Bucket, &obj.Name, &obj.Generation, &obj.Bytes); err != nil {
-			rows.Close()
+	var retryID string
+	err = tx.QueryRowContext(ctx, `UPDATE bqtail_ch_batches SET state='submitted'
+		WHERE id=(SELECT id FROM bqtail_ch_batches WHERE state='retry_write' AND write_after <= now()
+		          ORDER BY write_after,id LIMIT 1) RETURNING id`).Scan(&retryID)
+	if err == nil {
+		b, err := loadAssignedBatch(ctx, tx, retryID)
+		if err != nil {
 			return nil, err
 		}
-		candidates = append(candidates, obj)
+		return b, tx.Commit()
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	b.Objects, locked = selectObjects(b.Config, candidates, now.Sub(oldest))
-	if !locked || len(b.Objects) == 0 {
-		return nil, nil
+	b := &Batch{ID: id}
+	// The revision hashes the full configuration, including the feed.
+	skipped := []string{}
+	var headID int64
+	for {
+		var raw []byte
+		var revision, feed string
+		var receivedAt, now time.Time
+		err = tx.QueryRowContext(ctx, `SELECT id,feed,revision,config,received_at,now()
+			FROM bqtail_ch_objects WHERE batch_id IS NULL AND id>$1 AND NOT (revision=ANY($2))
+			ORDER BY id LIMIT 1`, headID, skipped).Scan(&headID, &feed, &revision, &raw, &receivedAt, &now)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var cfg Config
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, err
+		}
+		candidates, err := readObjects(ctx, tx, `SELECT id,bucket,name,generation,bytes FROM bqtail_ch_objects
+			WHERE batch_id IS NULL AND feed=$1 AND revision=$2 ORDER BY id LIMIT $3`,
+			feed, revision, cfg.ClickHouse.Batch.MaxFiles+1)
+		if err != nil {
+			return nil, err
+		}
+		files, ready := selectObjects(cfg, candidates, now.Sub(receivedAt))
+		if ready && len(files) > 0 {
+			b.Config = cfg
+			b.Objects = files
+			break
+		}
+		skipped = append(skipped, revision)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO bqtail_ch_batches (id,feed,state) VALUES ($1,$2,'submitted')`, b.ID, feed); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO bqtail_ch_batches (id,feed,state) VALUES ($1,$2,'submitted')`, b.ID, b.Config.Feed); err != nil {
 		return nil, err
 	}
 	ids := make([]int64, len(b.Objects))
@@ -165,10 +174,40 @@ func (j *Journal) Claim(ctx context.Context, id string) (*Batch, error) {
 	if count, err := result.RowsAffected(); err != nil || count != int64(len(ids)) {
 		return nil, fmt.Errorf("batch assignment affected %d of %d objects", count, len(ids))
 	}
-	if err := tx.Commit(); err != nil {
+	return b, tx.Commit()
+}
+
+func readObjects(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]Object, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
 		return nil, err
 	}
-	return &b, nil
+	defer rows.Close()
+	var objects []Object
+	for rows.Next() {
+		var obj Object
+		if err := rows.Scan(&obj.ID, &obj.Bucket, &obj.Name, &obj.Generation, &obj.Bytes); err != nil {
+			return nil, err
+		}
+		objects = append(objects, obj)
+	}
+	return objects, rows.Err()
+}
+
+func loadAssignedBatch(ctx context.Context, tx *sql.Tx, id string) (*Batch, error) {
+	b := &Batch{ID: id}
+	var raw []byte
+	if err := tx.QueryRowContext(ctx, `SELECT config FROM bqtail_ch_objects
+		WHERE batch_id=$1 ORDER BY id LIMIT 1`, id).Scan(&raw); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &b.Config); err != nil {
+		return nil, err
+	}
+	var err error
+	b.Objects, err = readObjects(ctx, tx, `SELECT id,bucket,name,generation,bytes
+		FROM bqtail_ch_objects WHERE batch_id=$1 ORDER BY id`, id)
+	return b, err
 }
 
 func selectObjects(cfg Config, candidates []Object, age time.Duration) ([]Object, bool) {
@@ -192,19 +231,22 @@ func selectObjects(cfg Config, candidates []Object, age time.Duration) ([]Object
 	return candidates, age >= time.Duration(limits.MaxAgeSeconds)*time.Second
 }
 
-func (j *Journal) finish(ctx context.Context, id, state, failure string) error {
-	result, err := j.db.ExecContext(ctx, `UPDATE bqtail_ch_batches
-		SET state=$2,failure=NULLIF($3,''),
+const maxReadFailures = 5
+
+func (j *Journal) finish(ctx context.Context, id, state, failure string) (string, error) {
+	var saved string
+	err := j.db.QueryRowContext(ctx, `UPDATE bqtail_ch_batches
+		SET state=CASE WHEN $2='retry_write' AND write_failures+1 >= $4 THEN 'held' ELSE $2 END,
+		    failure=NULLIF($3,''),
 		    written_at=CASE WHEN $2='written' THEN now() END, verify_after=now(),
-		    finished_at=CASE WHEN $2='held' THEN now() END
-		WHERE id=$1 AND state='submitted'`, id, state, failure)
-	if err != nil {
-		return err
+		    write_after=CASE WHEN $2='retry_write' THEN now()+interval '10 seconds'*power(2,write_failures) ELSE write_after END,
+		    finished_at=CASE WHEN $2='held' OR ($2='retry_write' AND write_failures+1 >= $4) THEN now() END,
+		    write_failures=write_failures+CASE WHEN $2='retry_write' THEN 1 ELSE 0 END
+		WHERE id=$1 AND state='submitted' RETURNING state`, id, state, failure, maxReadFailures).Scan(&saved)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = fmt.Errorf("batch %s is no longer submitted", id)
 	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		return fmt.Errorf("batch %s finalization affected %d rows", id, count)
-	}
-	return nil
+	return saved, err
 }
 
 func (j *Journal) claimVerification(ctx context.Context, token string) (*Batch, error) {
@@ -213,59 +255,38 @@ func (j *Journal) claimVerification(ctx context.Context, token string) (*Batch, 
 		return nil, err
 	}
 	defer tx.Rollback()
-	var b Batch
+	var id string
 	err = tx.QueryRowContext(ctx, `WITH candidate AS (
 		SELECT id FROM bqtail_ch_batches WHERE state='written' AND verify_after <= now()
 		ORDER BY verify_after, written_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
 	)
 	UPDATE bqtail_ch_batches AS batch SET verify_token=$1, verify_after=now()+interval '90 seconds'
-	FROM candidate WHERE batch.id=candidate.id RETURNING batch.id`, token).Scan(&b.ID)
+	FROM candidate WHERE batch.id=candidate.id RETURNING batch.id`, token).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var raw []byte
-	if err := tx.QueryRowContext(ctx, `SELECT config FROM bqtail_ch_objects
-		WHERE batch_id=$1 ORDER BY id LIMIT 1`, b.ID).Scan(&raw); err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(raw, &b.Config); err != nil {
-		return nil, err
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT bucket,name FROM bqtail_ch_objects WHERE batch_id=$1 ORDER BY id`, b.ID)
+	b, err := loadAssignedBatch(ctx, tx, id)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var obj Object
-		if err := rows.Scan(&obj.Bucket, &obj.Name); err != nil {
-			return nil, err
-		}
-		b.Objects = append(b.Objects, obj)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &b, nil
+	return b, tx.Commit()
 }
 
-func (j *Journal) finishVerification(ctx context.Context, id, token, state, failure string) error {
-	result, err := j.db.ExecContext(ctx, `UPDATE bqtail_ch_batches
-		SET state=$3, failure=NULLIF($4,''), verify_token=NULL,
-		    verify_after=now()+interval '30 seconds',
-		    finished_at=CASE WHEN $3<>'written' THEN now() END
-		WHERE id=$1 AND verify_token=$2 AND state='written'`, id, token, state, failure)
-	if err != nil {
-		return err
+func (j *Journal) finishVerification(ctx context.Context, id, token, state, failure string) (string, error) {
+	var saved string
+	err := j.db.QueryRowContext(ctx, `UPDATE bqtail_ch_batches
+		SET state=CASE WHEN $3='written' AND verify_failures+1 >= $5 THEN 'held' ELSE $3 END,
+		    failure=NULLIF($4,''), verify_token=NULL,
+		    verify_failures=verify_failures+CASE WHEN $3='written' THEN 1 ELSE 0 END,
+		    verify_after=now()+interval '30 seconds'*power(2,verify_failures),
+		    finished_at=CASE WHEN $3<>'written' OR verify_failures+1 >= $5 THEN now() END
+		WHERE id=$1 AND verify_token=$2 AND state='written' RETURNING state`,
+		id, token, state, failure, maxReadFailures).Scan(&saved)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = fmt.Errorf("batch %s verification lease was lost", id)
 	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		return fmt.Errorf("batch %s verification lease was lost", id)
-	}
-	return nil
+	return saved, err
 }

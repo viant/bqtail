@@ -74,18 +74,23 @@ func (w *Worker) RunOne(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	start := time.Now()
-	err = w.insert(ctx, b)
+	// Shutdown stops new claims. The active write keeps its existing query deadlines.
+	retry, err := w.insert(context.WithoutCancel(ctx), b)
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	state, failure := "written", ""
 	if err != nil {
 		state, failure = "held", err.Error()
+		if retry {
+			state = "retry_write"
+		}
 	}
-	if finishErr := w.journal.finish(finishCtx, b.ID, state, failure); finishErr != nil {
+	saved, finishErr := w.journal.finish(finishCtx, b.ID, state, failure)
+	if finishErr != nil {
 		return true, fmt.Errorf("batch %s remains submitted pending reconciliation: %w", b.ID, finishErr)
 	}
 	if err != nil {
-		return true, fmt.Errorf("batch %s held for review: %w", b.ID, err)
+		return true, fmt.Errorf("batch %s write (%s): %w", b.ID, saved, err)
 	}
 	var bytes int64
 	for _, obj := range b.Objects {
@@ -96,11 +101,11 @@ func (w *Worker) RunOne(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-func (w *Worker) insert(ctx context.Context, b *Batch) error {
+func (w *Worker) insert(ctx context.Context, b *Batch) (retry bool, err error) {
 	d := b.Config.ClickHouse
 	query, err := insertSQL(b)
 	if err != nil {
-		return err
+		return false, err
 	}
 	preflightCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -108,21 +113,21 @@ func (w *Worker) insert(ctx context.Context, b *Batch) error {
 	actual, err := w.query(preflightCtx, d, b.ID+"-engine", "SELECT engine FROM system.tables WHERE database = "+
 		literal(database)+" AND name = "+literal(table)+" FORMAT TabSeparatedRaw", nil)
 	if err != nil {
-		return err
+		return !permanentHTTP(err), err
 	}
 	if strings.TrimSpace(actual) != d.ExpectedEngine {
-		return fmt.Errorf("target engine does not match expected_engine")
+		return false, fmt.Errorf("target engine does not match expected_engine")
 	}
 	ctx, cancelInsert := context.WithTimeout(ctx, time.Duration(d.InsertSettings.MaxExecutionTime+30)*time.Second)
 	defer cancelInsert()
 	response, err := w.query(ctx, d, b.ID, query, d.InsertSettings.params())
 	if err != nil {
-		return err
+		return false, err
 	}
 	if strings.TrimSpace(response) != "" {
-		return fmt.Errorf("unexpected response body from INSERT, inspect ClickHouse query log")
+		return false, fmt.Errorf("unexpected response body from INSERT, inspect ClickHouse query log")
 	}
-	return nil
+	return false, nil
 }
 
 var errSourceCoverage = errors.New("ClickHouse source paths do not match the manifest; inspect for missing or zero-row files")
@@ -143,20 +148,25 @@ func (w *Worker) VerifyOne(ctx context.Context) (bool, error) {
 	verifyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	err = w.verify(verifyCtx, b, token)
 	cancel()
+	if err != nil && ctx.Err() != nil {
+		// A shutdown interrupted this read. The next verifier can reclaim the lease.
+		return true, nil
+	}
 	state, failure := "verified", ""
 	if err != nil {
 		state, failure = "written", err.Error()
-		if errors.Is(err, errSourceCoverage) {
+		if errors.Is(err, errSourceCoverage) || permanentHTTP(err) {
 			state = "held"
 		}
 	}
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if finishErr := w.journal.finishVerification(finishCtx, b.ID, token, state, failure); finishErr != nil {
+	saved, finishErr := w.journal.finishVerification(finishCtx, b.ID, token, state, failure)
+	if finishErr != nil {
 		return true, finishErr
 	}
 	if err != nil {
-		return true, fmt.Errorf("batch %s verification (%s): %w", b.ID, state, err)
+		return true, fmt.Errorf("batch %s verification (%s): %w", b.ID, saved, err)
 	}
 	log.Printf("ClickHouse batch %s verified source coverage files=%d", b.ID, len(b.Objects))
 	return true, nil
@@ -164,15 +174,7 @@ func (w *Worker) VerifyOne(ctx context.Context) (bool, error) {
 
 func (w *Worker) verify(ctx context.Context, b *Batch, token string) error {
 	d := b.Config.ClickHouse
-	database, table, _ := strings.Cut(d.Target, ".")
-	paths := make([]string, 0, len(b.Objects))
-	for _, obj := range b.Objects {
-		paths = append(paths, literal(obj.Bucket+"/"+obj.Name))
-	}
-	check := "SELECT toUInt8(arraySort(groupUniqArray(_source_path)) = arraySort([" +
-		strings.Join(paths, ", ") + "])) FROM `" + database + "`.`" + table +
-		"` WHERE _ingest_batch_id = " + literal(b.ID) + " FORMAT TabSeparatedRaw"
-	actual, err := w.query(ctx, d, b.ID+"-verify-"+token, check, url.Values{
+	actual, err := w.query(ctx, d, b.ID+"-verify-"+token, verificationSQL(b), url.Values{
 		"max_threads":        {"1"},
 		"max_execution_time": {"30"},
 		"max_memory_usage":   {strconv.FormatInt(d.InsertSettings.MaxMemoryUsage, 10)},
@@ -187,6 +189,34 @@ func (w *Worker) verify(ctx context.Context, b *Batch, token string) error {
 		return fmt.Errorf("unexpected response from ClickHouse verification query")
 	}
 	return nil
+}
+
+func verificationSQL(b *Batch) string {
+	cfg := b.Config
+	database, table, _ := strings.Cut(cfg.ClickHouse.Target, ".")
+	names := make([]string, 0, len(b.Objects))
+	for _, obj := range b.Objects {
+		names = append(names, literal(strings.TrimPrefix(obj.Name, cfg.When.Prefix)))
+	}
+	return "SELECT toUInt8(arraySort(groupUniqArray(_source_path)) = arraySort(arrayMap(name -> concat(" +
+		literal(cfg.When.Bucket+"/"+cfg.When.Prefix) + ", name), [" + strings.Join(names, ", ") +
+		"]))) FROM `" + database + "`.`" + table + "` WHERE _ingest_batch_id = " + literal(b.ID) + " FORMAT TabSeparatedRaw"
+}
+
+type queryRejection struct {
+	id, code string
+	status   int
+}
+
+func (e *queryRejection) Error() string {
+	return fmt.Sprintf("ClickHouse rejected query %s (HTTP %d, exception %q)", e.id, e.status, e.code)
+}
+
+func permanentHTTP(err error) bool {
+	var rejection *queryRejection
+	// ClickHouse can use HTTP 400 for query resource limits as well as permanent errors.
+	return errors.As(err, &rejection) && (rejection.status == http.StatusUnauthorized ||
+		rejection.status == http.StatusForbidden || rejection.status == http.StatusNotFound)
 }
 
 func (w *Worker) query(ctx context.Context, d Destination, id, query string, settings url.Values) (string, error) {
@@ -211,7 +241,7 @@ func (w *Worker) query(ctx context.Context, d Destination, id, query string, set
 		return "", fmt.Errorf("incomplete ClickHouse acknowledgement for query %s", id)
 	}
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-ClickHouse-Exception-Code") != "" {
-		return "", fmt.Errorf("ClickHouse rejected query %s (HTTP %d)", id, resp.StatusCode)
+		return "", &queryRejection{id: id, code: resp.Header.Get("X-ClickHouse-Exception-Code"), status: resp.StatusCode}
 	}
 	return string(body), nil
 }

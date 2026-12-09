@@ -106,7 +106,7 @@ func (d Destination) validate() error {
 		return fmt.Errorf("target, GCS named collection and immutable source keys are required")
 	}
 	switch d.ExpectedEngine {
-	case "MergeTree", "ReplicatedMergeTree", "ReplacingMergeTree", "ReplicatedReplacingMergeTree":
+	case "MergeTree", "ReplicatedMergeTree":
 	default:
 		return fmt.Errorf("unsupported expected_engine")
 	}

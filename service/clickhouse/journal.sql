@@ -30,10 +30,15 @@ CREATE INDEX IF NOT EXISTS bqtail_ch_batch_members
 
 ALTER TABLE bqtail_ch_batches
     ADD COLUMN IF NOT EXISTS written_at timestamptz,
+    ADD COLUMN IF NOT EXISTS write_after timestamptz NOT NULL DEFAULT now(),
+    ADD COLUMN IF NOT EXISTS write_failures integer NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS verify_after timestamptz NOT NULL DEFAULT now(),
+    ADD COLUMN IF NOT EXISTS verify_failures integer NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS verify_token text;
 ALTER TABLE bqtail_ch_batches DROP CONSTRAINT IF EXISTS bqtail_ch_batches_state_check;
 ALTER TABLE bqtail_ch_batches ADD CONSTRAINT bqtail_ch_batches_state_check
-    CHECK (state IN ('submitted', 'written', 'verified', 'done', 'held'));
+    CHECK (state IN ('submitted', 'retry_write', 'written', 'verified', 'done', 'held'));
+CREATE INDEX IF NOT EXISTS bqtail_ch_write_retry_queue
+    ON bqtail_ch_batches (write_after, id) WHERE state = 'retry_write';
 CREATE INDEX IF NOT EXISTS bqtail_ch_verification_queue
     ON bqtail_ch_batches (verify_after, written_at, id) WHERE state = 'written';
