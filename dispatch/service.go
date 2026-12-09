@@ -127,7 +127,14 @@ func (s *service) dispatch(ctx context.Context, response *contract.Response) err
 		cycle := contract.NewResponse()
 		done := make(chan error, 1)
 		go func() {
-			defer func() { <-dispatchCycleSlot }()
+			defer func() {
+				if cause := recover(); cause != nil {
+					err := fmt.Errorf("dispatch cycle panic: %v", cause)
+					cycle.AddError(err)
+					done <- err
+				}
+				<-dispatchCycleSlot
+			}()
 			done <- s.dispatchCycle(ctx, cycle)
 		}()
 		select {
@@ -488,18 +495,19 @@ func (s *service) dispatchBqEvents(ctx context.Context, response *contract.Respo
 	}
 
 	waitGroup.Wait()
-	if err != nil {
-		return err
-	}
 	if ctx.Err() != nil {
+		if err != nil {
+			return err
+		}
 		return ctx.Err()
 	}
 
 	response.Lock()
 	response.ListTime = fmt.Sprintf("%s", time.Since(startTime))
 	response.UnLock()
+	// A partial listing still permits per-job lookup for missing jobs.
 	s.notifyDoneProcesses(ctx, events, response, jobsByID)
-	return nil
+	return err
 }
 
 func (s *service) listBQJobs(ctx context.Context, projectID string, minCreated, maxCreated time.Time, jobsByID *jobs) error {
