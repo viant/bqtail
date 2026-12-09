@@ -2,6 +2,9 @@ package shared
 
 import "time"
 
+// ClickHouseWindowPrefix distinguishes ClickHouse windows in the existing dispatcher.
+const ClickHouseWindowPrefix = "clickhouse@"
+
 //Process status
 const (
 	//StatusOK response status
@@ -117,7 +120,6 @@ const (
 
 	//HourKey hour key
 	HourKey = "Hour"
-
 
 	//GroupID group key
 	GroupID = "GroupID"

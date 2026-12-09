@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"github.com/pkg/errors"
 	"github.com/viant/afs"
+	"github.com/viant/afs/matcher"
+	"github.com/viant/bqtail/service/clickhouse"
 	"github.com/viant/bqtail/stage"
 	"time"
 )
@@ -19,6 +21,7 @@ type Info struct {
 type Resource struct {
 	URL     string
 	ModTime time.Time
+	Bytes   int64 `json:",omitempty"`
 }
 
 //Window represent batching window
@@ -30,6 +33,9 @@ type Window struct {
 	URIs      []string    `json:",omitempty"`
 	Resources []*Resource `json:",omitempty"`
 	Locations []string    `json:",omitempty"`
+
+	ClickHouse     *clickhouse.Destination `json:",omitempty"`
+	ClickHouseWhen *matcher.Basic          `json:",omitempty"`
 }
 
 //NewWindow create a stage batch window

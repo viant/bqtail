@@ -44,7 +44,7 @@ func (c Config) Match(URL string) []*config.Rule {
 			if c.Disabled != nil && *c.Disabled {
 				matched[i].Disabled = true
 			}
-			if c.Async != nil {
+			if c.Async != nil && matched[i].ClickHouse == nil {
 				matched[i].Async = *c.Async
 			}
 		}

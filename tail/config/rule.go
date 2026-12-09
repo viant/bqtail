@@ -8,6 +8,7 @@ import (
 	"github.com/viant/afs/matcher"
 	"github.com/viant/afs/url"
 	"github.com/viant/bqtail/base"
+	"github.com/viant/bqtail/service/clickhouse"
 	"github.com/viant/bqtail/shared"
 	"github.com/viant/bqtail/stage"
 	"github.com/viant/bqtail/task"
@@ -32,6 +33,8 @@ type Rule struct {
 	InvalidSchemaURL      string         `json:",omitempty"`
 	CounterURL            string         `json:",omitempty"`
 	MaxReload             *int           `json:",omitempty"`
+
+	ClickHouse *clickhouse.Destination `json:",omitempty"`
 }
 
 //Name returns rule name derived from name
@@ -94,6 +97,9 @@ func (r *Rule) IsDMLCopy() bool {
 
 //DestTable returns dest table
 func (r *Rule) DestTable(URL string, modTime time.Time) string {
+	if r.ClickHouse != nil {
+		return r.ClickHouse.Target
+	}
 	if r.Dest.Table == "" {
 		return ""
 	}
@@ -106,6 +112,9 @@ func (r *Rule) DestTable(URL string, modTime time.Time) string {
 
 //HasMatch returns true if URL matches prefix or suffix
 func (r *Rule) HasMatch(URL string) bool {
+	if r.ClickHouse != nil && (url.Scheme(URL, "") != "gs" || url.Host(URL) != r.ClickHouse.SourceBucket) {
+		return false
+	}
 	location := url.Path(URL)
 	parent, name := path.Split(location)
 	match := r.When.Match(parent, file.NewInfo(name, 0, 0644, time.Now(), false))
@@ -114,6 +123,21 @@ func (r *Rule) HasMatch(URL string) bool {
 
 //Validate checks if rule is valid
 func (r Rule) Validate() error {
+	if r.ClickHouse != nil {
+		if r.Dest != nil || !r.Async || r.Batch == nil || r.When.Prefix == "" || r.When.Suffix != ".parquet" ||
+			r.Batch.MultiPath || r.Batch.RollOver || r.Batch.UsePatternHash || r.Batch.Group != nil || len(r.Batch.GroupByParameters) != 0 ||
+			r.OnLoad != nil || len(r.OnSuccess) != 0 || len(r.OnFailure) != 0 {
+			return fmt.Errorf("ClickHouse requires an async single-path Parquet batch rule with no BigQuery destination or actions")
+		}
+		if r.Batch.Window != nil {
+			window := *r.Batch.Window
+			window.Init()
+			if err := window.Validate(); err != nil {
+				return err
+			}
+		}
+		return r.ClickHouse.Validate()
+	}
 	if r.Dest == nil {
 		return fmt.Errorf("dest was empty")
 	}
@@ -122,6 +146,9 @@ func (r Rule) Validate() error {
 
 //Init initialises rule
 func (r *Rule) Init(ctx context.Context, fs afs.Service) error {
+	if r.ClickHouse != nil {
+		return nil
+	}
 	actions := r.Actions()
 	if r.Dest.Pattern != "" && r.When.Filter == "" {
 		r.When.Filter = r.Dest.Pattern

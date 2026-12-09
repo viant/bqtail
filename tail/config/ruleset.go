@@ -98,7 +98,7 @@ func (r Ruleset) MatchByTable(table string) *Rule {
 	}
 
 	for i := range r.Rules {
-		if r.Rules[i].Dest.Match(table) {
+		if r.Rules[i].Dest != nil && r.Rules[i].Dest.Match(table) {
 			return r.Rules[i]
 		}
 	}
@@ -180,8 +180,10 @@ func (r *Ruleset) loadRule(ctx context.Context, fs afs.Service, URL string) ([]*
 		if rules[i].Info.Workflow == "" {
 			rules[i].Info.Workflow = name
 		}
-		if err := rules[i].Dest.Init(); err != nil {
-			return nil, err
+		if rules[i].ClickHouse == nil {
+			if err := rules[i].Dest.Init(); err != nil {
+				return nil, err
+			}
 		}
 		if err := rules[i].Init(ctx, fs); err != nil {
 			return nil, errors.Wrap(err, "failed to initialises pose action")

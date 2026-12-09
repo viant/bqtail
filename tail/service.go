@@ -121,8 +121,17 @@ func (s *service) tail(ctx context.Context, request *contract.Request, response 
 	if rule == nil {
 		return nil
 	}
+	if rule.ClickHouse != nil && url.Scheme(s.config.AsyncTaskURL, "") != gs.Scheme {
+		return fmt.Errorf("ClickHouse requires a GCS AsyncTaskURL")
+	}
 	source, err := s.fs.Object(ctx, request.SourceURL, option.NewObjectKind(true))
 	if err != nil {
+		if rule.ClickHouse != nil {
+			exists, checkErr := s.fs.Exists(ctx, request.SourceURL, option.NewObjectKind(true))
+			if checkErr != nil || exists {
+				return err
+			}
+		}
 		response.NotFoundError = err.Error()
 		response.Status = shared.StatusNotFound
 		return nil
@@ -252,6 +261,10 @@ func (s *service) canRetryEvent(ctx context.Context, errorCounterURL string, res
 
 func (s *service) newProcess(ctx context.Context, source astorage.Object, rule *config.Rule, request *contract.Request, response *contract.Response) (*stage.Process, error) {
 	result := stage.NewProcess(request.EventID, stage.NewSource(source.URL(), source.ModTime()), rule.Info.URL, rule.Async)
+	if rule.ClickHouse != nil {
+		result.DestTable = rule.ClickHouse.Target
+		return result, nil
+	}
 	params, err := rule.Dest.Params(result.Source.URL)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to expand destination parameters")
@@ -325,6 +338,10 @@ func (s *service) runLoadProcess(ctx context.Context, request *contract.Request,
 	}
 	if processJob.Rule = s.config.Rule(ctx, processJob.RuleURL); processJob.Rule == nil {
 		return errors.Errorf("failed to lookup rule: '%v'", processJob.RuleURL)
+	}
+	if processJob.Rule.ClickHouse != nil {
+		response.Retriable = true
+		return fmt.Errorf("BigQuery load process requires its original rule: %s", processJob.RuleURL)
 	}
 	if shared.IsInfoLoggingLevel() {
 		shared.LogF("\nreplaying load process %v ...\n", process.EventID)
@@ -460,6 +477,14 @@ func (s *service) runPostLoadActions(ctx context.Context, request *contract.Requ
 }
 
 func (s *service) runBatch(ctx context.Context, request *contract.Request, response *contract.Response) error {
+	if isClickHouseTrigger(request.SourceURL) {
+		response.Retriable = true
+		if err := s.runClickHouseBatch(ctx, request.SourceURL); err != nil {
+			return err
+		}
+		response.Retriable = false
+		return nil
+	}
 	window, err := batch.GetWindow(ctx, request.SourceURL, s.fs)
 	if err != nil {
 		object, _ := s.fs.Object(ctx, request.SourceURL, option.NewObjectKind(true))
@@ -486,6 +511,10 @@ func (s *service) runBatch(ctx context.Context, request *contract.Request, respo
 	if rule == nil {
 		response.Retriable = true
 		return fmt.Errorf("batch rule was not found for %v", window.RuleURL)
+	}
+	if rule.ClickHouse != nil {
+		response.Retriable = true
+		return fmt.Errorf("BigQuery batch requires its original rule: %s", window.RuleURL)
 	}
 	if rule.Batch == nil {
 		response.Retriable = true

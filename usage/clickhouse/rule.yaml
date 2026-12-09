@@ -1,29 +1,31 @@
-feed: events
-when:
-  bucket: example-events
-  prefix: feeds/events/
-  suffix: .parquet
-clickhouse:
-  endpoint: https://clickhouse.example.net:8443
-  target: ingest.events_local
-  expected_engine: MergeTree
-  gcs_collection: bqtail_gcs
-  immutable_names: true
-  columns:
-    - name: event_id
-      type: UInt64
-    - name: event_time
-      type: DateTime64(3, 'UTC')
-    - name: account_id
-      type: UInt64
-  batch:
-    max_age_seconds: 30
-    max_files: 250
-    max_bytes: 536870912
-  insert_settings:
-    max_threads: 4
-    max_insert_threads: 2
-    max_memory_usage: 4294967296
-    max_execution_time: 120
-    min_insert_block_size_rows: 0
-    min_insert_block_size_bytes: 67108864
+Async: true
+When:
+  Prefix: /feeds/events/
+  Suffix: .parquet
+Batch:
+  Window:
+    DurationInSec: 60
+ClickHouse:
+  Endpoint: https://clickhouse.example.net:8443
+  Target: ingest.events_local
+  ExpectedEngine: MergeTree
+  GCSCollection: bqtail_gcs
+  SourceBucket: source-example
+  ImmutableNames: true
+  Columns:
+    - Name: event_id
+      Type: UInt64
+    - Name: event_time
+      Type: DateTime64(3, 'UTC')
+    - Name: account_id
+      Type: UInt64
+  Batch:
+    MaxFiles: 250
+    MaxBytes: 536870912
+  InsertSettings:
+    MaxThreads: 4
+    MaxInsertThreads: 2
+    MaxMemoryUsage: 4294967296
+    MaxExecutionTime: 120
+    MinInsertBlockRows: 0
+    MinInsertBlockBytes: 67108864

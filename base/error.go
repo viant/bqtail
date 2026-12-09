@@ -75,12 +75,17 @@ func IsNotFoundError(err error) bool {
 		return false
 	}
 	message := err.Error()
-	if apiError, ok := err.(*googleapi.Error); ok {
-		if apiError.Code == http.StatusNotFound {
-			return true
-		}
+	var apiError *googleapi.Error
+	if errors.As(err, &apiError) && apiError.Code == http.StatusNotFound {
+		return true
 	}
 	return strings.Contains(message, noFound)
+}
+
+// IsPreconditionFailed reports a failed GCS object generation precondition.
+func IsPreconditionFailed(err error) bool {
+	var apiError *googleapi.Error
+	return errors.As(err, &apiError) && apiError.Code == http.StatusPreconditionFailed
 }
 
 //IsDuplicateJobError returns true if duplicate job error
@@ -109,7 +114,6 @@ func IsPermissionDenied(err error) bool {
 	message := err.Error()
 	return strings.Contains(message, accessDenied)
 }
-
 
 //IsPreConditionError
 func IsPreConditionError(err error) bool {

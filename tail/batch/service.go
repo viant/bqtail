@@ -85,6 +85,9 @@ func (s *service) tryAcquireWindow(ctx context.Context, process *stage.Process, 
 		suffixRaw += parentURL
 	}
 	windowDest = fmt.Sprintf("%v_%v", process.DestTable, base.Hash(suffixRaw))
+	if rule.ClickHouse != nil {
+		windowDest = shared.ClickHouseWindowPrefix + windowDest
+	}
 	taskURL := s.taskURLProvider(rule)
 	batch := rule.Batch
 	windowURL := batch.WindowURL(taskURL, windowDest, process.Source.Time)
@@ -108,12 +111,16 @@ func (s *service) tryAcquireWindow(ctx context.Context, process *stage.Process, 
 		}
 	}
 	window = NewWindow(process, startTime, endTime, windowURL)
+	if rule.ClickHouse != nil {
+		window.ClickHouse = rule.ClickHouse
+		window.ClickHouseWhen = &rule.When
+	}
 	windowData, _ := json.Marshal(window)
 	err = s.fs.Upload(ctx, windowURL, file.DefaultFileOsMode, bytes.NewReader(windowData), option.NewGeneration(true, 0))
 
 	//If file does exists by  Exists operation, try to upload batch file,
 	//if there is a race condition ignore precondition or rate limit it means batch file exists, - ignore error and quite
-	if isPreConditionError(err) || isRateError(err) {
+	if isPreConditionError(err) || (rule.ClickHouse == nil && isRateError(err)) {
 		window := NewWindow(process, startTime, endTime, windowURL)
 		if rule.Batch.MultiPath {
 			if err = s.addLocationFile(ctx, window, parentURL); err != nil {
@@ -190,6 +197,9 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 		return errors.Wrapf(err, "failed to list batch %v data files", baseURL)
 	}
 	for _, object := range objects {
+		if rule.ClickHouse != nil && object.IsDir() {
+			continue
+		}
 		if rule.HasMatch(object.URL()) {
 			source := stage.NewSource(object.URL(), object.ModTime())
 			if windowGroupKey != "" {
@@ -209,12 +219,14 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 			if windowGroupKey != "" {
 				modSource = windowGroupKey
 			}
-			table, err := rule.Dest.ExpandTableWithModSource(rule.Dest.Table, source, modSource)
-			if err != nil {
-				return errors.Wrapf(err, "failed to expand table: %v", rule.Dest.Table)
-			}
-			if table != window.DestTable {
-				continue
+			if rule.ClickHouse == nil {
+				table, err := rule.Dest.ExpandTableWithModSource(rule.Dest.Table, source, modSource)
+				if err != nil {
+					return errors.Wrapf(err, "failed to expand table: %v", rule.Dest.Table)
+				}
+				if table != window.DestTable {
+					continue
+				}
 			}
 			if object.ModTime().After(window.End) || object.ModTime().Equal(window.End) {
 				continue
@@ -223,7 +235,11 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 				continue
 			}
 			*result = append(*result, object.URL())
-			window.Resources = append(window.Resources, &Resource{URL: object.URL(), ModTime: object.ModTime()})
+			resource := &Resource{URL: object.URL(), ModTime: object.ModTime()}
+			if rule.ClickHouse != nil {
+				resource.Bytes = object.Size()
+			}
+			window.Resources = append(window.Resources, resource)
 		}
 	}
 	return nil

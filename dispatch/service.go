@@ -10,6 +10,7 @@ import (
 	"github.com/viant/afs/option"
 	astorage "github.com/viant/afs/storage"
 	"github.com/viant/afs/url"
+	"github.com/viant/bqtail/base"
 	"github.com/viant/bqtail/dispatch/contract"
 	"github.com/viant/bqtail/dispatch/project"
 	"github.com/viant/bqtail/service/batch"
@@ -211,6 +212,10 @@ func addEvents(projectID string, events []astorage.Object, registry *project.Reg
 			continue
 		}
 		if path.Ext(event.Name()) == shared.WindowExt {
+			if strings.HasPrefix(event.Name(), shared.ClickHouseWindowPrefix) {
+				registry.Add(shared.ClickHouseWindowPrefix, event)
+				continue
+			}
 			destProject := extractBatchDestProject(event)
 			if destProject == "" {
 				destProject = projectID
@@ -272,6 +277,14 @@ func (s *service) wait(ctx context.Context, waitGroup *sync.WaitGroup) bool {
 
 func (s *service) dispatchEvents(ctx context.Context, waitGroup *sync.WaitGroup, response *contract.Response, projectEvents *project.Events, batches project.ScheduleBatches) {
 	defer waitGroup.Done()
+	if projectEvents.ProjectID == shared.ClickHouseWindowPrefix {
+		for _, item := range projectEvents.Items {
+			if err := s.processBatch(ctx, response, item, projectEvents.Performance, batches); err != nil {
+				response.AddError(err)
+			}
+		}
+		return
+	}
 	group := sync.WaitGroup{}
 	group.Add(2)
 	var err error
@@ -517,6 +530,9 @@ func (s *service) processBatch(ctx context.Context, response *contract.Response,
 	if !time.Now().After(dueTime.Add(shared.StorageListVisibilityDelayMs * time.Millisecond)) {
 		return nil
 	}
+	if strings.HasPrefix(obj.Name(), shared.ClickHouseWindowPrefix) {
+		return s.publishClickHouseWindow(ctx, obj)
+	}
 	scheduledURL := strings.Replace(batchURL, shared.WindowExt, shared.WindowExtScheduled, 1)
 	isScheduled := scheduled.HasSchedule(scheduledURL)
 	if isScheduled {
@@ -542,6 +558,29 @@ func (s *service) processBatch(ctx context.Context, response *contract.Response,
 		}
 	}
 	return e
+}
+
+func (s *service) publishClickHouseWindow(ctx context.Context, obj astorage.Object) error {
+	trigger := url.Join("gs://"+s.config.TriggerBucket, s.config.BatchPrefix, obj.Name())
+	generation := option.NewGeneration(true, 0)
+	current, err := s.fs.Object(ctx, trigger, option.NewObjectKind(true), generation)
+	if err != nil && !base.IsNotFoundError(err) {
+		return err
+	}
+	if err == nil {
+		if time.Since(current.ModTime()) < 30*time.Minute {
+			return nil
+		}
+		// Refresh stale delivery without overwriting a trigger that another dispatcher just published.
+		if generation.Generation <= 0 {
+			return fmt.Errorf("could not read generation of ClickHouse trigger %s", trigger)
+		}
+	}
+	err = s.fs.Upload(ctx, trigger, file.DefaultFileOsMode, strings.NewReader("."), generation)
+	if base.IsPreconditionFailed(err) {
+		return nil
+	}
+	return err
 }
 
 func (s *service) getMaxTriggerDelay() time.Duration {
