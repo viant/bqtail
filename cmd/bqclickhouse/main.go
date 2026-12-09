@@ -16,9 +16,13 @@ import (
 func main() {
 	migrate := flag.Bool("migrate", false, "create journal schema and exit")
 	runners := flag.Int("workers", 2, "maximum simultaneous inserts per process")
+	verifiers := flag.Int("verifiers", 1, "maximum simultaneous verification reads per process")
 	flag.Parse()
 	if *runners < 1 || *runners > 8 {
 		log.Fatal("-workers must be between 1 and 8")
+	}
+	if *verifiers < 0 || *verifiers > 4 {
+		log.Fatal("-verifiers must be between 0 and 4")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -42,6 +46,9 @@ func main() {
 	var wg sync.WaitGroup
 	for range *runners {
 		wg.Go(func() { worker.Run(ctx) })
+	}
+	for range *verifiers {
+		wg.Go(func() { worker.RunVerification(ctx) })
 	}
 	wg.Wait()
 }

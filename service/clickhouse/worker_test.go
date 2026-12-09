@@ -98,10 +98,19 @@ func TestJournalWorker253Files(t *testing.T) {
 	if err := j.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := j.db.ExecContext(ctx, `INSERT INTO bqtail_ch_batches (id,feed,state) VALUES ('legacy-done','legacy','done')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Migrate(ctx); err != nil {
+		t.Fatalf("repeat migration with a legacy done row: %v", err)
+	}
 
 	var mu sync.Mutex
 	inserts := make(map[string]int)
 	failNextInsert := false
+	verifyStarted := make(chan struct{})
+	releaseVerify := make(chan struct{})
+	failVerification := true
 	server := httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		query, _ := io.ReadAll(r.Body)
 		switch {
@@ -120,6 +129,22 @@ func TestJournalWorker253Files(t *testing.T) {
 				fmt.Fprint(rw, "late server exception")
 			}
 		case strings.HasPrefix(string(query), "SELECT toUInt8"):
+			if r.URL.Query().Get("max_threads") != "1" {
+				t.Error("verification did not use its own thread limit")
+			}
+			mu.Lock()
+			fail := failVerification
+			failVerification = false
+			mu.Unlock()
+			if fail {
+				close(verifyStarted)
+				select {
+				case <-releaseVerify:
+				case <-r.Context().Done():
+				}
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			fmt.Fprintln(rw, "1")
 		default:
 			t.Errorf("unexpected query: %.120s", query)
@@ -170,11 +195,59 @@ func TestJournalWorker253Files(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	var written int
+	if err := j.db.QueryRowContext(ctx, `SELECT count(*) FROM bqtail_ch_batches WHERE state='written'`).Scan(&written); err != nil || written != 2 {
+		t.Fatalf("writer did not checkpoint before verification: written=%d err=%v", written, err)
+	}
+	leased, err := j.claimVerification(ctx, "abandoned")
+	if err != nil || leased == nil {
+		t.Fatalf("could not acquire test lease: %v", err)
+	}
+	if _, err := j.db.ExecContext(ctx, `UPDATE bqtail_ch_batches SET verify_after=now()-interval '1 minute' WHERE id=$1`, leased.ID); err != nil {
+		t.Fatal(err)
+	}
+	reclaimed, err := j.claimVerification(ctx, "reclaimed")
+	if err != nil || reclaimed == nil || reclaimed.ID != leased.ID {
+		t.Fatalf("expired verification was not reclaimed: %v", err)
+	}
+	if err := j.finishVerification(ctx, leased.ID, "abandoned", "verified", ""); err == nil {
+		t.Fatal("expired verifier completed a reclaimed lease")
+	}
+	if err := j.finishVerification(ctx, reclaimed.ID, "reclaimed", "written", ""); err != nil {
+		t.Fatal(err)
+	}
+	verifyResult := make(chan error, 1)
+	go func() {
+		_, err := w.VerifyOne(ctx)
+		verifyResult <- err
+	}()
+	select {
+	case <-verifyStarted:
+	case <-ctx.Done():
+		t.Fatal("verifier never started")
+	}
+	var unblock sync.Once
+	defer unblock.Do(func() { close(releaseVerify) })
 	if _, err := j.db.ExecContext(ctx, "UPDATE bqtail_ch_objects SET received_at=now()-interval '1 minute' WHERE batch_id IS NULL"); err != nil {
 		t.Fatal(err)
 	}
 	if done, err := w.RunOne(ctx); err != nil || !done {
 		t.Fatalf("aged final batch: done=%v err=%v", done, err)
+	}
+	unblock.Do(func() { close(releaseVerify) })
+	if err := <-verifyResult; err == nil {
+		t.Fatal("verification read failure was not reported")
+	}
+	if _, err := j.db.ExecContext(ctx, `UPDATE bqtail_ch_batches SET verify_after=now() WHERE state='written'`); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if ok, err := w.VerifyOne(ctx); err != nil || !ok {
+			t.Fatalf("retry and drain verification: claimed=%v err=%v", ok, err)
+		}
+	}
+	if ok, err := w.VerifyOne(ctx); err != nil || ok {
+		t.Fatalf("verifier picked up legacy done work: claimed=%v err=%v", ok, err)
 	}
 	mu.Lock()
 	var counts = map[int]int{}
@@ -197,7 +270,7 @@ func TestJournalWorker253Files(t *testing.T) {
 		t.Fatalf("held batch was retried: done=%v err=%v", done, err)
 	}
 	var done, held, files int
-	err = j.db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state='done'), count(*) FILTER (WHERE state='held'),
+	err = j.db.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE state='verified'), count(*) FILTER (WHERE state='held'),
 		(SELECT count(*) FROM bqtail_ch_objects) FROM bqtail_ch_batches`).Scan(&done, &held, &files)
 	if err != nil || done != 3 || held != 1 || files != 254 {
 		t.Fatalf("unexpected journal: done=%d held=%d files=%d err=%v", done, held, files, err)

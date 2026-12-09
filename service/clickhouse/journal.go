@@ -194,12 +194,78 @@ func selectObjects(cfg Config, candidates []Object, age time.Duration) ([]Object
 
 func (j *Journal) finish(ctx context.Context, id, state, failure string) error {
 	result, err := j.db.ExecContext(ctx, `UPDATE bqtail_ch_batches
-		SET state=$2,failure=NULLIF($3,''),finished_at=now() WHERE id=$1 AND state='submitted'`, id, state, failure)
+		SET state=$2,failure=NULLIF($3,''),
+		    written_at=CASE WHEN $2='written' THEN now() END, verify_after=now(),
+		    finished_at=CASE WHEN $2='held' THEN now() END
+		WHERE id=$1 AND state='submitted'`, id, state, failure)
 	if err != nil {
 		return err
 	}
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return fmt.Errorf("batch %s finalization affected %d rows", id, count)
+	}
+	return nil
+}
+
+func (j *Journal) claimVerification(ctx context.Context, token string) (*Batch, error) {
+	tx, err := j.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var b Batch
+	err = tx.QueryRowContext(ctx, `WITH candidate AS (
+		SELECT id FROM bqtail_ch_batches WHERE state='written' AND verify_after <= now()
+		ORDER BY verify_after, written_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+	)
+	UPDATE bqtail_ch_batches AS batch SET verify_token=$1, verify_after=now()+interval '90 seconds'
+	FROM candidate WHERE batch.id=candidate.id RETURNING batch.id`, token).Scan(&b.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	if err := tx.QueryRowContext(ctx, `SELECT config FROM bqtail_ch_objects
+		WHERE batch_id=$1 ORDER BY id LIMIT 1`, b.ID).Scan(&raw); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &b.Config); err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT bucket,name FROM bqtail_ch_objects WHERE batch_id=$1 ORDER BY id`, b.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var obj Object
+		if err := rows.Scan(&obj.Bucket, &obj.Name); err != nil {
+			return nil, err
+		}
+		b.Objects = append(b.Objects, obj)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+func (j *Journal) finishVerification(ctx context.Context, id, token, state, failure string) error {
+	result, err := j.db.ExecContext(ctx, `UPDATE bqtail_ch_batches
+		SET state=$3, failure=NULLIF($4,''), verify_token=NULL,
+		    verify_after=now()+interval '30 seconds',
+		    finished_at=CASE WHEN $3<>'written' THEN now() END
+		WHERE id=$1 AND verify_token=$2 AND state='written'`, id, token, state, failure)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return fmt.Errorf("batch %s verification lease was lost", id)
 	}
 	return nil
 }

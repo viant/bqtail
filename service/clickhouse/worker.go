@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -25,14 +26,29 @@ func NewWorker(j *Journal, user, pass string) (*Worker, error) {
 	if user == "" || pass == "" {
 		return nil, fmt.Errorf("BQTAIL_CH_USER and BQTAIL_CH_PASSWORD are required")
 	}
+	transport := http.DefaultTransport
+	if base, ok := transport.(*http.Transport); ok {
+		pooled := base.Clone()
+		pooled.MaxIdleConnsPerHost = 12 // Retain connections for the maximum writer and verifier slots.
+		transport = pooled
+	}
 	return &Worker{journal: j, user: user, pass: pass, client: &http.Client{
+		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }
 
 func (w *Worker) Run(ctx context.Context) {
+	runLoop(ctx, w.RunOne)
+}
+
+func (w *Worker) RunVerification(ctx context.Context) {
+	runLoop(ctx, w.VerifyOne)
+}
+
+func runLoop(ctx context.Context, runOne func(context.Context) (bool, error)) {
 	for ctx.Err() == nil {
-		done, err := w.RunOne(ctx)
+		done, err := runOne(ctx)
 		if err != nil {
 			log.Printf("ClickHouse worker: %v", err)
 		}
@@ -57,10 +73,11 @@ func (w *Worker) RunOne(ctx context.Context) (bool, error) {
 	if b == nil || err != nil {
 		return false, err
 	}
+	start := time.Now()
 	err = w.insert(ctx, b)
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	state, failure := "done", ""
+	state, failure := "written", ""
 	if err != nil {
 		state, failure = "held", err.Error()
 	}
@@ -70,7 +87,12 @@ func (w *Worker) RunOne(ctx context.Context) (bool, error) {
 	if err != nil {
 		return true, fmt.Errorf("batch %s held for review: %w", b.ID, err)
 	}
-	log.Printf("ClickHouse batch %s done feed=%s target=%s files=%d", b.ID, b.Config.Feed, b.Config.ClickHouse.Target, len(b.Objects))
+	var bytes int64
+	for _, obj := range b.Objects {
+		bytes += obj.Bytes
+	}
+	log.Printf("ClickHouse batch %s written feed=%s target=%s files=%d source_bytes=%d write_ms=%d",
+		b.ID, b.Config.Feed, b.Config.ClickHouse.Target, len(b.Objects), bytes, time.Since(start).Milliseconds())
 	return true, nil
 }
 
@@ -100,6 +122,49 @@ func (w *Worker) insert(ctx context.Context, b *Batch) error {
 	if strings.TrimSpace(response) != "" {
 		return fmt.Errorf("unexpected response body from INSERT, inspect ClickHouse query log")
 	}
+	return nil
+}
+
+var errSourceCoverage = errors.New("ClickHouse source paths do not match the manifest; inspect for missing or zero-row files")
+
+// VerifyOne only reads ClickHouse. An expired verification lease can safely be reclaimed.
+func (w *Worker) VerifyOne(ctx context.Context) (bool, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return false, err
+	}
+	token := hex.EncodeToString(nonce[:])
+	claimCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	b, err := w.journal.claimVerification(claimCtx, token)
+	cancel()
+	if b == nil || err != nil {
+		return false, err
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	err = w.verify(verifyCtx, b, token)
+	cancel()
+	state, failure := "verified", ""
+	if err != nil {
+		state, failure = "written", err.Error()
+		if errors.Is(err, errSourceCoverage) {
+			state = "held"
+		}
+	}
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if finishErr := w.journal.finishVerification(finishCtx, b.ID, token, state, failure); finishErr != nil {
+		return true, finishErr
+	}
+	if err != nil {
+		return true, fmt.Errorf("batch %s verification (%s): %w", b.ID, state, err)
+	}
+	log.Printf("ClickHouse batch %s verified source coverage files=%d", b.ID, len(b.Objects))
+	return true, nil
+}
+
+func (w *Worker) verify(ctx context.Context, b *Batch, token string) error {
+	d := b.Config.ClickHouse
+	database, table, _ := strings.Cut(d.Target, ".")
 	paths := make([]string, 0, len(b.Objects))
 	for _, obj := range b.Objects {
 		paths = append(paths, literal(obj.Bucket+"/"+obj.Name))
@@ -107,12 +172,19 @@ func (w *Worker) insert(ctx context.Context, b *Batch) error {
 	check := "SELECT toUInt8(arraySort(groupUniqArray(_source_path)) = arraySort([" +
 		strings.Join(paths, ", ") + "])) FROM `" + database + "`.`" + table +
 		"` WHERE _ingest_batch_id = " + literal(b.ID) + " FORMAT TabSeparatedRaw"
-	actual, err = w.query(ctx, d, b.ID+"-verify", check, d.InsertSettings.params())
+	actual, err := w.query(ctx, d, b.ID+"-verify-"+token, check, url.Values{
+		"max_threads":        {"1"},
+		"max_execution_time": {"30"},
+		"max_memory_usage":   {strconv.FormatInt(d.InsertSettings.MaxMemoryUsage, 10)},
+	})
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(actual) != "1" {
-		return fmt.Errorf("ClickHouse source paths do not match the manifest; inspect for missing or zero-row files")
+		if strings.TrimSpace(actual) == "0" {
+			return errSourceCoverage
+		}
+		return fmt.Errorf("unexpected response from ClickHouse verification query")
 	}
 	return nil
 }

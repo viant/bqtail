@@ -27,3 +27,13 @@ CREATE INDEX IF NOT EXISTS bqtail_ch_pending_group
     ON bqtail_ch_objects (feed, revision, id) WHERE batch_id IS NULL;
 CREATE INDEX IF NOT EXISTS bqtail_ch_batch_members
     ON bqtail_ch_objects (batch_id) WHERE batch_id IS NOT NULL;
+
+ALTER TABLE bqtail_ch_batches
+    ADD COLUMN IF NOT EXISTS written_at timestamptz,
+    ADD COLUMN IF NOT EXISTS verify_after timestamptz NOT NULL DEFAULT now(),
+    ADD COLUMN IF NOT EXISTS verify_token text;
+ALTER TABLE bqtail_ch_batches DROP CONSTRAINT IF EXISTS bqtail_ch_batches_state_check;
+ALTER TABLE bqtail_ch_batches ADD CONSTRAINT bqtail_ch_batches_state_check
+    CHECK (state IN ('submitted', 'written', 'verified', 'done', 'held'));
+CREATE INDEX IF NOT EXISTS bqtail_ch_verification_queue
+    ON bqtail_ch_batches (verify_after, written_at, id) WHERE state = 'written';
