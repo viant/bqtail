@@ -293,10 +293,15 @@ func (c *Client) verifyChunk(ctx context.Context, fs afs.Service, key string, m 
 	sql := "SELECT toUInt8(arraySort(groupUniqArray(_source_path)) = arraySort(arrayMap(name -> concat(" +
 		literal(d.SourceBucket+"/"+m.Prefix) + ", name), [" + strings.Join(literals, ", ") +
 		"]))) FROM `" + database + "`.`" + table + "` WHERE _ingest_batch_id = " + literal(id) + " FORMAT TabSeparatedRaw"
-	actual, err := c.query(ctx, d, id+"-verify", sql, url.Values{
+	settings := url.Values{
 		"max_threads": {"1"}, "max_execution_time": {"30"},
 		"max_memory_usage": {strconv.FormatInt(d.InsertSettings.MaxMemoryUsage, 10)},
-	})
+	}
+	if d.ExpectedEngine == "Distributed" {
+		settings.Set("skip_unavailable_shards", "0")
+		settings.Set("optimize_skip_unused_shards", "0")
+	}
+	actual, err := c.query(ctx, d, id+"-verify", sql, settings)
 	if err != nil {
 		return err
 	}

@@ -56,11 +56,14 @@ func (d Destination) Validate() error {
 	}
 	table := strings.Split(d.Target, ".")
 	if len(table) != 2 || !identifier.MatchString(table[0]) || !identifier.MatchString(table[1]) ||
-		!identifier.MatchString(d.GCSCollection) || !d.ImmutableNames || !bucketName.MatchString(d.SourceBucket) {
-		return fmt.Errorf("target, GCS named collection, source bucket and immutable source keys are required")
+		!d.ImmutableNames || !bucketName.MatchString(d.SourceBucket) {
+		return fmt.Errorf("target, source bucket and immutable source keys are required")
+	}
+	if d.GCSCollection != "" && !identifier.MatchString(d.GCSCollection) {
+		return fmt.Errorf("invalid GCS named collection")
 	}
 	switch d.ExpectedEngine {
-	case "MergeTree", "ReplicatedMergeTree":
+	case "MergeTree", "ReplicatedMergeTree", "Distributed":
 	default:
 		return fmt.Errorf("unsupported expected_engine")
 	}
@@ -71,7 +74,7 @@ func (d Destination) Validate() error {
 	if s.MaxThreads < 1 || s.MaxThreads > 64 || s.MaxInsertThreads < 1 || s.MaxInsertThreads > 32 ||
 		s.MaxMemoryUsage <= 0 || s.MaxExecutionTime < 1 || s.MaxExecutionTime > 1800 ||
 		(s.MinInsertBlockRows != nil && *s.MinInsertBlockRows < 0) || s.MinInsertBlockBytes < 0 ||
-		s.InsertQuorum < 0 || (s.InsertQuorum > 0 && !strings.HasPrefix(d.ExpectedEngine, "Replicated")) {
+		s.InsertQuorum < 0 || (s.InsertQuorum > 0 && d.ExpectedEngine != "ReplicatedMergeTree") {
 		return fmt.Errorf("invalid insert settings")
 	}
 	seen := map[string]bool{"_ingest_batch_id": true, "_source_path": true, "_path": true}

@@ -43,7 +43,14 @@ func (c *Client) checkEngine(ctx context.Context, d Destination, id string) erro
 func (c *Client) insert(ctx context.Context, d Destination, bucket, prefix, id string, names []string) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(d.InsertSettings.MaxExecutionTime+30)*time.Second)
 	defer cancel()
-	reply, err := c.query(ctx, d, id, insertSQL(d, bucket, prefix, id, names), d.InsertSettings.params())
+	settings := d.InsertSettings.params()
+	if d.ExpectedEngine == "Distributed" {
+		settings.Set("distributed_foreground_insert", "1")
+		settings.Set("parallel_distributed_insert_select", "0")
+		settings.Set("insert_distributed_one_random_shard", "0")
+		settings.Set("skip_unavailable_shards", "0")
+	}
+	reply, err := c.query(ctx, d, id, insertSQL(d, bucket, prefix, id, names), settings)
 	if err != nil {
 		return err
 	}
@@ -95,10 +102,14 @@ func insertSQL(d Destination, bucket, prefix, id string, names []string) string 
 	}
 	db, table, _ := strings.Cut(d.Target, ".")
 	projection := strings.Join(columns, ", ")
+	sourceStructure := literal(strings.Join(structure, ", "))
+	args := literal(source) + ", 'Parquet', " + sourceStructure
+	if d.GCSCollection != "" {
+		args = d.GCSCollection + ", url=" + literal(source) + ", format='Parquet', structure=" + sourceStructure
+	}
 	return "INSERT INTO `" + db + "`.`" + table + "` (" + projection + ", _ingest_batch_id, _source_path) " +
 		"SELECT " + projection + ", " + literal(id) + ", concat(" +
-		literal(bucket+"/"+prefix) + ", _file) FROM gcs(" + d.GCSCollection +
-		", url=" + literal(source) + ", format='Parquet', structure=" + literal(strings.Join(structure, ", ")) + ")"
+		literal(bucket+"/"+prefix) + ", _file) FROM gcs(" + args + ")"
 }
 
 func literal(value string) string {
