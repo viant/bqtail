@@ -11,6 +11,8 @@ Once BigQuery job is done, BqDispatcher move a trace file to BqTail Trigger buck
 
 Dispatch service is a HTTP cloud function that is scheduled to run every minutes.
 
+When `FUNCTION_TIMEOUT_SEC` is set, dispatch uses the shorter of `TimeToLiveInMin` and the invocation budget after reserving time to return the HTTP response. An expired dispatch budget ends the polling loop normally. Performance logging uses an earlier deadline so a slow journal write cannot consume the remaining dispatch budget. The standalone dispatcher can leave the variable unset to run continuously.
+
 During each run dispatcher matches scheduled batched load jobs and completed Big Query job with with post action file [${AsyncTaskURL}/${JobID}.json]
 Where $JobID uses [info.go](../../../../stage/info.go) to encode dest table, original data trigger EventID, step, and actions
 ```json
@@ -76,4 +78,4 @@ Example configuration
 
 ### Deployment
 
-See [Generic Deployment](../deployment/README.md) automation and post deployment testing  
+See [Generic Deployment](../deployment/README.md) automation and post deployment testing
