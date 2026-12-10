@@ -26,6 +26,7 @@ type Destination struct {
 	Target         string
 	ExpectedEngine string `yaml:"expected_engine"`
 	GCSCollection  string `yaml:"gcs_collection"`
+	GCSReadView    string `yaml:"gcs_read_view"`
 	SourceBucket   string
 	ImmutableNames bool `yaml:"immutable_names"`
 	Columns        []Column
@@ -61,6 +62,9 @@ func (d Destination) Validate() error {
 	}
 	if d.GCSCollection != "" && !identifier.MatchString(d.GCSCollection) {
 		return fmt.Errorf("invalid GCS named collection")
+	}
+	if d.GCSReadView != "" && (!identifier.MatchString(d.GCSReadView) || d.GCSCollection != "") {
+		return fmt.Errorf("gcs_read_view must be an identifier in the target database and cannot be combined with gcs_collection")
 	}
 	switch d.ExpectedEngine {
 	case "MergeTree", "ReplicatedMergeTree", "Distributed":

@@ -113,6 +113,11 @@ func insertSQL(d Destination, bucket, prefix, id string, names []string) string 
 	}
 	db, table, _ := strings.Cut(d.Target, ".")
 	projection := strings.Join(columns, ", ")
+	if d.GCSReadView != "" {
+		return "INSERT INTO `" + db + "`.`" + table + "` (" + projection + ", _ingest_batch_id, _source_path) " +
+			"SELECT " + projection + ", " + literal(id) + ", concat(" + literal(bucket+"/"+prefix) + ", source_file) FROM `" +
+			db + "`.`" + d.GCSReadView + "`(prefix=" + literal(prefix) + ", selector=" + literal(selector) + ")"
+	}
 	sourceStructure := literal(strings.Join(structure, ", "))
 	args := literal(source) + ", 'Parquet', " + sourceStructure
 	if d.GCSCollection != "" {
