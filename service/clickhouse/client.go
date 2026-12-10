@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+
+	"cloud.google.com/go/compute/metadata"
 	"strconv"
 	"strings"
 	"time"
@@ -69,6 +72,14 @@ func (c *Client) query(ctx context.Context, d Destination, id, query string, set
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(d.Endpoint, "/")+"/?"+settings.Encode(), strings.NewReader(query))
 	if err != nil {
 		return "", fmt.Errorf("invalid ClickHouse request")
+	}
+	// Pin the token audience and recipient to the same operator-configured origin.
+	if origin := os.Getenv("BQTAIL_CH_IAM_ORIGIN"); origin != "" && req.URL.Scheme == "https" && origin == "https://"+req.URL.Host {
+		token, err := metadata.GetWithContext(ctx, "instance/service-accounts/default/identity?audience="+url.QueryEscape(origin))
+		if err != nil {
+			return "", fmt.Errorf("could not obtain Cloud Run identity token for ClickHouse query %s", id)
+		}
+		req.Header.Set("X-Serverless-Authorization", "Bearer "+token)
 	}
 	req.SetBasicAuth(c.user, c.pass)
 	req.Header.Set("Content-Type", "text/plain")
