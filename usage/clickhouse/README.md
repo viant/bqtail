@@ -6,7 +6,7 @@ Deploy the existing `BqTail` and scheduled `BqDispatch` Cloud Functions. A sourc
 
 1. Add [rule.yaml](rule.yaml) to the existing BqTail `RulesURL`. Deploy a GCS finalize trigger for the source bucket and the existing operational trigger bucket. Scope the rule to one immutable feed and ensure that no other enabled rule matches it. Each batch window discovers files in one directory. Use literal directory segments and unique filenames. Enforce immutability and retain objects through verification and reconciliation.
 2. Apply [table.sql](table.sql) for a local target, or configure the Distributed target below. Use a stable HTTPS endpoint so verification can see acknowledged inserts. Give the ClickHouse identity INSERT and audit-column read privileges. Set `ClickHouse.GCSCollection` to a named collection with scoped source access, or leave it empty to use the server's existing authentication for the source URL. Without matching server credentials, only publicly readable objects can be loaded in that mode. Provide `BQTAIL_CH_USER` and `BQTAIL_CH_PASSWORD` to BqTail using its secret-backed runtime configuration.
-3. Use the existing GCS `AsyncTaskURL`, trigger bucket and `BatchPrefix`. Restrict writes to these operational locations to the BQTail service identities. Enable retries for the Cloud Function and alert on repeated invocation errors and old batch windows. Set `FUNCTION_TIMEOUT_SEC` for BqTail below the deployed invocation timeout. Allow time for file discovery plus at least `MaxExecutionTime + 55` seconds for the engine check, INSERT, and marker operations.
+3. Use the existing GCS `AsyncTaskURL`, trigger bucket and `BatchPrefix`. Restrict writes to these operational locations to the BQTail service identities. Enable retries for the Cloud Function and alert on repeated invocation errors and old batch windows. Set `FUNCTION_TIMEOUT_SEC` for BqTail below the deployed invocation timeout. Allow time for file discovery, up to 20 seconds of engine and source-view preflight, and at least `MaxExecutionTime + 45` seconds after preflight for submission and durable acknowledgment.
 4. Keep the previous YAML paths stable through the rollout. For a change to routing, drain the old window at a controlled boundary or use a disjoint source prefix. Each window pins its matcher and ClickHouse target settings.
 
 `Batch.Window.DurationInSec` sets the BQTail batching window. `ClickHouse.Batch` caps the files and compressed source bytes per INSERT. A large window can contain multiple INSERTs. BqTail also caps the exact filename selector. An unsupported name or individually oversized object stops the window with an error. A redelivery skips acknowledged chunks, so an invocation can resume the remainder after running out of time before submission.
@@ -15,7 +15,7 @@ Deploy the existing `BqTail` and scheduled `BqDispatch` Cloud Functions. A sourc
 
 Set `ClickHouse.ExpectedEngine: Distributed` and point `ClickHouse.Target` at the wrapper. Use an explicit sharding key and append-only `MergeTree` or `ReplicatedMergeTree` backing tables. The wrapper and every backing table need `_ingest_batch_id String` and `_source_path String`. Keep `skip_unavailable_shards` off in the wrapper definition and give the initiating node access to the GCS source.
 
-BqTail forces foreground shard delivery and normal sharding-key routing for this mode. The initiating ClickHouse node reads GCS and routes the rows. Use `internal_replication=true` on shards backed by replicated tables. Foreground delivery then acknowledges one replica per shard, and the pilot's `InsertQuorum` override is limited to direct `ReplicatedMergeTree` targets. Verification reads through the wrapper across shards and may need to retry while replicas catch up. A foreground INSERT can still fail after some shards accepted rows, so reconcile any unresolved submission across the shards before repair. Existing query joins continue to use the table's existing shard placement.
+With the default `coordinator_read`, BqTail uses foreground shard delivery and the target sharding key. The initiating ClickHouse node reads GCS and routes the rows. The other ingestion modes below select parallel reads and shard-local placement explicitly. Use `internal_replication=true` on shards backed by replicated tables. Foreground delivery then acknowledges one replica per shard, and the pilot's `InsertQuorum` override is limited to direct `ReplicatedMergeTree` targets. Verification reads through the wrapper across shards and may need to retry while replicas catch up. A foreground INSERT can still fail after some shards accepted rows, so reconcile any unresolved submission across the shards before repair. Choose the ingestion mode to match the placement expected by query joins.
 
 ## Inspecting a run
 
@@ -44,3 +44,32 @@ Measure peak file arrival rate, time from window end to acknowledgement, acknowl
 For an IAM-protected Cloud Run proxy, set BQTAIL_CH_IAM_ORIGIN to its exact HTTPS origin (no trailing slash) and use that origin as the rule endpoint. BqTail obtains an audience-bound ID token from its runtime identity for matching requests, sends it in X-Serverless-Authorization, and passes ClickHouse Basic authentication separately. Grant the runtime identity Cloud Run Invoker on the proxy.
 
 Set `ClickHouse.GCSReadView` to a parameterized view in the target database when the loader login should only be able to read a specific source. The view takes `prefix` and `selector` string parameters and returns the configured input columns plus `source_file` (the base filename). The view must read the rule's source bucket, reject selectors and prefixes outside that rule, and use a scoped reader credential. Use a definer with source access and grant the loader SELECT on the view. Choose either `GCSReadView` or `GCSCollection`.
+
+## Ingestion modes
+
+These are BqTail configuration values. Each maps to ClickHouse SQL as follows.
+
+| IngestionMode | Source reader | parallel_distributed_insert_select | Placement |
+| --- | --- | --- | --- |
+| coordinator_read (default) | gcs | 0 | Target sharding key |
+| distributed_read | s3Cluster | 0 | Target sharding key |
+| shard_local | s3Cluster | 2 | Reading shard |
+
+ClickHouse documents the underlying [cluster source function](https://clickhouse.com/docs/sql-reference/table-functions/s3Cluster) and [parallel_distributed_insert_select setting](https://clickhouse.com/docs/operations/settings/settings#parallel_distributed_insert_select).
+
+
+Omitting `ClickHouse.IngestionMode` keeps `coordinator_read`, which reads GCS on the initiating node and routes rows with the destination table's sharding key.
+
+```yaml
+ClickHouse:
+  IngestionMode: distributed_read
+  Cluster: poc
+```
+
+`distributed_read` uses `s3Cluster()` to distribute GCS reads, gathers the results at the coordinator, and routes rows through the Distributed target's sharding key. `shard_local` uses `s3Cluster()` and mode 2 to insert on the reading shard. File assignment determines row placement in `shard_local`, so queries requiring a sharding-key placement guarantee should use `coordinator_read` or `distributed_read`. Keep GLOBAL joins where related feeds use different placement.
+
+Both cluster modes require a Distributed target whose cluster matches `Cluster`. Every reader needs the source credentials and permissions, and all destination shards must be available. Source-file selection, GCS acknowledgments and redelivery markers apply to every mode. Change modes using a fresh source prefix or after draining pending windows, since each manifest pins its mode.
+
+For `distributed_read` with `GCSReadView`, supply a parameterized view that accepts `prefix`, `selector`, and `cluster`, uses `s3Cluster()`, and returns the configured columns plus `source_file`. The view owner must restrict source prefixes, filenames and permitted clusters. Deploy matching credentials to its reader nodes. Existing coordinator-read views keep the original two-parameter interface. The view must call `s3Cluster` with either the literal configured cluster or `{cluster:String}` as its first argument. Preflight checks that the execution plan uses only cluster reads. `shard_local` requires a direct source or named collection and rejects `GCSReadView`, because wrapping the source in a view prevents ClickHouse’s local-write optimization.
+
+Cluster readers also need external-source privileges under the identity used for secondary queries. A source view's definer rights on the coordinator can be insufficient on remote readers. Verify a real multi-node read as the loader identity before activation. On clusters with legacy source grants, READ can expand to the legacy S3 privilege, which includes WRITE. Review the server's source-grant configuration and effective permissions before granting it.

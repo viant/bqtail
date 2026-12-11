@@ -6,6 +6,7 @@ Batch:
   Window:
     DurationInSec: 60
 ClickHouse:
+  IngestionMode: coordinator_read
   Endpoint: https://clickhouse.example.net:8443
   Target: ingest.events_local
   ExpectedEngine: MergeTree

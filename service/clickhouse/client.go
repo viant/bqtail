@@ -2,16 +2,19 @@ package clickhouse
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 
-	"cloud.google.com/go/compute/metadata"
 	"strconv"
 	"strings"
 	"time"
+
+	"cloud.google.com/go/compute/metadata"
 )
 
 type Client struct {
@@ -40,6 +43,42 @@ func (c *Client) checkEngine(ctx context.Context, d Destination, id string) erro
 	if strings.TrimSpace(actual) != d.ExpectedEngine {
 		return fmt.Errorf("target engine does not match expected_engine for batch %s", id)
 	}
+	if d.IngestionMode == "distributed_read" || d.IngestionMode == "shard_local" {
+		engine, err := c.queryWithLimit(ctx, d, id+"-cluster", "SELECT engine_full FROM system.tables WHERE database = "+
+			literal(database)+" AND name = "+literal(table)+" FORMAT TabSeparatedRaw", nil, 1<<20)
+		if err != nil {
+			return err
+		}
+		first, _, ok := strings.Cut(strings.TrimPrefix(engine, "Distributed("), ",")
+		cluster := strings.Trim(strings.TrimSpace(first), "'`")
+		if strings.Contains(cluster, "{") {
+			raw, err := c.queryWithLimit(ctx, d, id+"-macros", "SELECT macro, substitution FROM system.macros FORMAT JSONEachRow", nil, 1<<20)
+			if err != nil {
+				return err
+			}
+			macros := make(map[string]string)
+			decoder := json.NewDecoder(strings.NewReader(raw))
+			for decoder.More() {
+				var macro struct{ Macro, Substitution string }
+				if err := decoder.Decode(&macro); err != nil {
+					return fmt.Errorf("could not decode target cluster macros")
+				}
+				macros[macro.Macro] = macro.Substitution
+			}
+			for range 100 {
+				previous := cluster
+				for name, value := range macros {
+					cluster = strings.ReplaceAll(cluster, "{"+name+"}", value)
+				}
+				if cluster == previous || !strings.Contains(cluster, "{") {
+					break
+				}
+			}
+		}
+		if !ok || cluster != d.Cluster {
+			return fmt.Errorf("target cluster does not match configured cluster")
+		}
+	}
 	return nil
 }
 
@@ -49,7 +88,11 @@ func (c *Client) insert(ctx context.Context, d Destination, bucket, prefix, id s
 	settings := d.InsertSettings.params()
 	if d.ExpectedEngine == "Distributed" {
 		settings.Set("distributed_foreground_insert", "1")
-		settings.Set("parallel_distributed_insert_select", "0")
+		mode := "0"
+		if d.IngestionMode == "shard_local" {
+			mode = "2"
+		}
+		settings.Set("parallel_distributed_insert_select", mode)
 		settings.Set("insert_distributed_one_random_shard", "0")
 		settings.Set("skip_unavailable_shards", "0")
 	}
@@ -64,6 +107,10 @@ func (c *Client) insert(ctx context.Context, d Destination, bucket, prefix, id s
 }
 
 func (c *Client) query(ctx context.Context, d Destination, id, query string, settings url.Values) (string, error) {
+	return c.queryWithLimit(ctx, d, id, query, settings, 4096)
+}
+
+func (c *Client) queryWithLimit(ctx context.Context, d Destination, id, query string, settings url.Values, limit int64) (string, error) {
 	if settings == nil {
 		settings = make(url.Values)
 	}
@@ -88,8 +135,8 @@ func (c *Client) query(ctx context.Context, d Destination, id, query string, set
 		return "", fmt.Errorf("ClickHouse transport failed, inspect query %s", id)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
-	if err != nil || len(body) > 4096 {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(body)) > limit {
 		return "", fmt.Errorf("incomplete ClickHouse acknowledgement for query %s", id)
 	}
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-ClickHouse-Exception-Code") != "" {
@@ -99,33 +146,106 @@ func (c *Client) query(ctx context.Context, d Destination, id, query string, set
 }
 
 func insertSQL(d Destination, bucket, prefix, id string, names []string) string {
+	source, fileColumn := sourceSQL(d, bucket, prefix, names)
+	columns := make([]string, 0, len(d.Columns))
+	for _, column := range d.Columns {
+		columns = append(columns, "`"+column.Name+"`")
+	}
+	db, table, _ := strings.Cut(d.Target, ".")
+	projection := strings.Join(columns, ", ")
+	return "INSERT INTO `" + db + "`.`" + table + "` (" + projection + ", _ingest_batch_id, _source_path) " +
+		"SELECT " + projection + ", " + literal(id) + ", concat(" + literal(bucket+"/"+prefix) + ", " + fileColumn + ") FROM " + source
+}
+
+func sourceSQL(d Destination, bucket, prefix string, names []string) (string, string) {
 	selector := names[0]
 	if len(names) > 1 {
 		selector = "{" + strings.Join(names, ",") + "}"
 	}
-	source := "https://storage.googleapis.com/" + bucket + "/" + prefix + selector
-	columns := make([]string, 0, len(d.Columns))
-	structure := make([]string, 0, len(d.Columns))
-	for _, c := range d.Columns {
-		name := "`" + c.Name + "`"
-		columns = append(columns, name)
-		structure = append(structure, name+" "+c.Type)
-	}
-	db, table, _ := strings.Cut(d.Target, ".")
-	projection := strings.Join(columns, ", ")
 	if d.GCSReadView != "" {
-		return "INSERT INTO `" + db + "`.`" + table + "` (" + projection + ", _ingest_batch_id, _source_path) " +
-			"SELECT " + projection + ", " + literal(id) + ", concat(" + literal(bucket+"/"+prefix) + ", source_file) FROM `" +
-			db + "`.`" + d.GCSReadView + "`(prefix=" + literal(prefix) + ", selector=" + literal(selector) + ")"
+		db, _, _ := strings.Cut(d.Target, ".")
+		args := "prefix=" + literal(prefix) + ", selector=" + literal(selector)
+		if d.IngestionMode == "distributed_read" {
+			args += ", cluster=" + literal(d.Cluster)
+		}
+		return "`" + db + "`.`" + d.GCSReadView + "`(" + args + ")", "source_file"
 	}
-	sourceStructure := literal(strings.Join(structure, ", "))
-	args := literal(source) + ", 'Parquet', " + sourceStructure
+	structure := make([]string, 0, len(d.Columns))
+	for _, column := range d.Columns {
+		structure = append(structure, "`"+column.Name+"` "+column.Type)
+	}
+	source := "https://storage.googleapis.com/" + bucket + "/" + prefix + selector
+	args := literal(source) + ", 'Parquet', " + literal(strings.Join(structure, ", "))
 	if d.GCSCollection != "" {
-		args = d.GCSCollection + ", url=" + literal(source) + ", format='Parquet', structure=" + sourceStructure
+		args = d.GCSCollection + ", url=" + literal(source) + ", format='Parquet', structure=" + literal(strings.Join(structure, ", "))
 	}
-	return "INSERT INTO `" + db + "`.`" + table + "` (" + projection + ", _ingest_batch_id, _source_path) " +
-		"SELECT " + projection + ", " + literal(id) + ", concat(" +
-		literal(bucket+"/"+prefix) + ", _file) FROM gcs(" + args + ")"
+	if d.IngestionMode == "distributed_read" || d.IngestionMode == "shard_local" {
+		return "s3Cluster(" + literal(d.Cluster) + ", " + args + ")", "_file"
+	}
+	return "gcs(" + args + ")", "_file"
+}
+
+var clusterViewSource = regexp.MustCompile(`(?i)\bs3Cluster\(\s*([^,]+),`)
+
+type readPlan struct {
+	Node  string `json:"Node Type"`
+	Plans []readPlan
+}
+
+func (p readPlan) clusterReadCount() int {
+	if len(p.Plans) == 0 {
+		if p.Node == "ReadFromCluster" {
+			return 1
+		}
+		return -1
+	}
+	count := 0
+	for _, child := range p.Plans {
+		readers := child.clusterReadCount()
+		if readers < 0 {
+			return -1
+		}
+		count += readers
+	}
+	return count
+}
+
+func (c *Client) checkReadView(ctx context.Context, d Destination, id, prefix string, names []string) error {
+	if d.IngestionMode != "distributed_read" || d.GCSReadView == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	db, _, _ := strings.Cut(d.Target, ".")
+	parameters, err := c.query(ctx, d, id+"-parameters", "SELECT toUInt8(arraySort(parameterized_view_parameters) = "+
+		"arraySort([('prefix', 'String'), ('selector', 'String'), ('cluster', 'String')])) FROM system.tables WHERE database = "+
+		literal(db)+" AND name = "+literal(d.GCSReadView)+" FORMAT TabSeparatedRaw", nil)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(parameters) != "1" {
+		return fmt.Errorf("distributed_read view requires prefix, selector and cluster String parameters")
+	}
+	definition, err := c.queryWithLimit(ctx, d, id+"-view", "SELECT create_table_query FROM system.tables WHERE database = "+
+		literal(db)+" AND name = "+literal(d.GCSReadView)+" FORMAT TabSeparatedRaw", nil, 1<<20)
+	if err != nil {
+		return err
+	}
+	sources := clusterViewSource.FindAllStringSubmatch(definition, -1)
+	if len(sources) != 1 || (strings.TrimSpace(sources[0][1]) != "{cluster:String}" &&
+		strings.TrimSpace(sources[0][1]) != literal(d.Cluster)) {
+		return fmt.Errorf("distributed_read view must bind s3Cluster to the configured cluster")
+	}
+	source, _ := sourceSQL(d, d.SourceBucket, prefix, names)
+	raw, err := c.queryWithLimit(ctx, d, id+"-plan", "EXPLAIN PLAN json=1 SELECT * FROM "+source+" FORMAT TabSeparatedRaw", nil, 1<<20)
+	if err != nil {
+		return err
+	}
+	var plans []struct{ Plan readPlan }
+	if json.Unmarshal([]byte(raw), &plans) != nil || len(plans) != 1 || plans[0].Plan.clusterReadCount() != 1 {
+		return fmt.Errorf("distributed_read view must resolve to exactly one cluster source")
+	}
+	return nil
 }
 
 func literal(value string) string {

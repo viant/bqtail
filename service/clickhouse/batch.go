@@ -166,6 +166,12 @@ func (c *Client) Process(ctx context.Context, fs afs.Service, stateURL, source s
 			}
 			engineChecked = true
 		}
+		if err := c.checkReadView(ctx, d, id, m.Prefix, chunk.Names); err != nil {
+			return err
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= time.Duration(d.InsertSettings.MaxExecutionTime+45)*time.Second {
+			return fmt.Errorf("batch invocation needs more time after preflight to submit and checkpoint %s", id)
+		}
 		started := time.Now()
 		claimCtx, cancelClaim := context.WithTimeout(ctx, 5*time.Second)
 		acquired, err := create(claimCtx, fs, key+".submitted", []byte(id))

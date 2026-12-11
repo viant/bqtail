@@ -22,6 +22,8 @@ type Column struct {
 }
 
 type Destination struct {
+	IngestionMode  string
+	Cluster        string
 	Endpoint       string
 	Target         string
 	ExpectedEngine string `yaml:"expected_engine"`
@@ -65,6 +67,21 @@ func (d Destination) Validate() error {
 	}
 	if d.GCSReadView != "" && (!identifier.MatchString(d.GCSReadView) || d.GCSCollection != "") {
 		return fmt.Errorf("gcs_read_view must be an identifier in the target database and cannot be combined with gcs_collection")
+	}
+	switch d.IngestionMode {
+	case "", "coordinator_read":
+		if d.Cluster != "" {
+			return fmt.Errorf("cluster is only used with distributed_read or shard_local")
+		}
+	case "distributed_read", "shard_local":
+		if !identifier.MatchString(d.Cluster) || d.ExpectedEngine != "Distributed" {
+			return fmt.Errorf("cluster reads require a cluster identifier and a Distributed target")
+		}
+	default:
+		return fmt.Errorf("unsupported ingestion mode %q: use coordinator_read, distributed_read or shard_local", d.IngestionMode)
+	}
+	if d.IngestionMode == "shard_local" && d.GCSReadView != "" {
+		return fmt.Errorf("shard_local requires a direct s3Cluster source; gcs_read_view prevents local-write optimization")
 	}
 	switch d.ExpectedEngine {
 	case "MergeTree", "ReplicatedMergeTree", "Distributed":
