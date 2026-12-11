@@ -96,7 +96,7 @@ func (s *service) tryAcquireWindow(ctx context.Context, process *stage.Process, 
 		start := rule.Batch.WindowEndTime(process.Source.Time).Add(-rule.Batch.Window.Duration)
 		windowDest += "_" + strconv.FormatInt(start.Unix(), 10)
 	}
-	if rule.ClickHouse != nil || rule.UsesWorkflow() {
+	if rule.UsesWorkflow() {
 		windowDest = shared.ClickHouseWindowPrefix + windowDest
 	}
 	taskURL := s.taskURLProvider(rule)
@@ -131,16 +131,12 @@ func (s *service) tryAcquireWindow(ctx context.Context, process *stage.Process, 
 	if rule.UsesWorkflow() {
 		window.WorkflowRule = rule
 	}
-	if rule.ClickHouse != nil {
-		window.ClickHouse = rule.ClickHouse
-		window.ClickHouseWhen = &rule.When
-	}
 	windowData, _ := json.Marshal(window)
 	err = s.fs.Upload(ctx, windowURL, file.DefaultFileOsMode, bytes.NewReader(windowData), option.NewGeneration(true, 0))
 
 	//If file does exists by  Exists operation, try to upload batch file,
 	//if there is a race condition ignore precondition or rate limit it means batch file exists, - ignore error and quite
-	if isPreConditionError(err) || (rule.ClickHouse == nil && !rule.UsesWorkflow() && isRateError(err)) {
+	if isPreConditionError(err) || (!rule.UsesWorkflow() && isRateError(err)) {
 		window := NewWindow(process, startTime, endTime, windowURL)
 		if rule.Batch.MultiPath {
 			if err = s.addLocationFile(ctx, window, parentURL, rule.UsesWorkflow()); err != nil {
@@ -226,7 +222,7 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 		return errors.Wrapf(err, "failed to list batch %v data files", baseURL)
 	}
 	for _, object := range objects {
-		if (rule.ClickHouse != nil || rule.UsesWorkflow()) && object.IsDir() {
+		if rule.UsesWorkflow() && object.IsDir() {
 			continue
 		}
 		if rule.HasMatch(object.URL()) {
@@ -273,7 +269,7 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 			}
 			*result = append(*result, object.URL())
 			resource := &Resource{URL: object.URL(), ModTime: object.ModTime()}
-			if rule.ClickHouse != nil || rule.UsesWorkflow() {
+			if rule.UsesWorkflow() {
 				resource.Bytes = object.Size()
 			}
 			window.Resources = append(window.Resources, resource)
