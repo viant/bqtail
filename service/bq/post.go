@@ -41,7 +41,7 @@ func (s *service) schedulePostTask(ctx context.Context, job *bigquery.Job, actio
 	})
 }
 
-//Post post big query job
+// Post post big query job
 func (s *service) Post(ctx context.Context, callerJob *bigquery.Job, action *task.Action) (*bigquery.Job, error) {
 	job, err := s.post(ctx, callerJob, action)
 	if job == nil {
@@ -123,7 +123,7 @@ func (s *service) post(ctx context.Context, job *bigquery.Job, action *task.Acti
 		detail, _ := json.Marshal(job)
 		err = errors.Wrapf(err, "failed to submit: %T %s", call, detail)
 		if callJob == nil {
-			return nil, err
+			return nil, &SubmissionError{Err: err}
 		}
 	}
 

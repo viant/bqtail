@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-//Ruleset represents route slice
+// Ruleset represents route slice
 type Ruleset struct {
 	RulesURL  string
 	CheckInMs int
@@ -27,6 +27,7 @@ func (r *Ruleset) modify(ctx context.Context, fs afs.Service, URL string) {
 	loaded, err := r.loadRule(ctx, fs, URL)
 	if err != nil {
 		log.Printf("failed to load rule: %v: %v", URL, err)
+		return
 	}
 	var temp = make([]*Rule, 0)
 	rules := r.Rules
@@ -52,7 +53,7 @@ func (r *Ruleset) remove(ctx context.Context, fs afs.Service, URL string) {
 	r.Rules = temp
 }
 
-//Rule returns  a rule for URL
+// Rule returns  a rule for URL
 func (r *Ruleset) Rule(ctx context.Context, URL string) *Rule {
 	rules := r.Rules
 	for _, rule := range rules {
@@ -63,7 +64,7 @@ func (r *Ruleset) Rule(ctx context.Context, URL string) *Rule {
 	return nil
 }
 
-//Match returns the match rules
+// Match returns the match rules
 func (r Ruleset) Match(URL string) []*Rule {
 	if len(r.Rules) == 0 {
 		return nil
@@ -91,7 +92,7 @@ func (r Ruleset) Match(URL string) []*Rule {
 	return matched
 }
 
-//MatchByTable returns the first match route
+// MatchByTable returns the first match route
 func (r Ruleset) MatchByTable(table string) *Rule {
 	if len(r.Rules) == 0 {
 		return nil
@@ -105,7 +106,7 @@ func (r Ruleset) MatchByTable(table string) *Rule {
 	return nil
 }
 
-//Validate checks if routes are valid
+// Validate checks if routes are valid
 func (r Ruleset) Validate() error {
 	if len(r.Rules) == 0 {
 		return nil
@@ -118,7 +119,7 @@ func (r Ruleset) Validate() error {
 	return nil
 }
 
-//UsesBatchInSyncMode returns true if routes uses batch
+// UsesBatchInSyncMode returns true if routes uses batch
 func (r Ruleset) UsesBatchInSyncMode() bool {
 	if len(r.Rules) == 0 {
 		return false
@@ -131,7 +132,7 @@ func (r Ruleset) UsesBatchInSyncMode() bool {
 	return false
 }
 
-//UsesAsync returns true if routes uses async mode
+// UsesAsync returns true if routes uses async mode
 func (r Ruleset) UsesAsync() bool {
 	if len(r.Rules) == 0 {
 		return false
@@ -144,7 +145,7 @@ func (r Ruleset) UsesAsync() bool {
 	return false
 }
 
-//Init initialises resources
+// Init initialises resources
 func (r *Ruleset) Init(ctx context.Context, fs afs.Service, projectID string) error {
 	if err := r.initRules(); err != nil {
 		return err
@@ -155,7 +156,7 @@ func (r *Ruleset) Init(ctx context.Context, fs afs.Service, projectID string) er
 	return err
 }
 
-//ReloadIfNeeded reloads rule if there is a change
+// ReloadIfNeeded reloads rule if there is a change
 func (r *Ruleset) ReloadIfNeeded(ctx context.Context, fs afs.Service) (bool, error) {
 	return r.Loader.Notify(ctx, fs)
 }
@@ -176,11 +177,12 @@ func (r *Ruleset) loadRule(ctx context.Context, fs afs.Service, URL string) ([]*
 		name = string(name[:len(name)-len(ext)])
 	}
 	for i := range rules {
+		rules[i].RuleIndex = i
 		rules[i].Info.URL = URL
 		if rules[i].Info.Workflow == "" {
 			rules[i].Info.Workflow = name
 		}
-		if rules[i].ClickHouse == nil {
+		if rules[i].HasBigQuery() {
 			if err := rules[i].Dest.Init(); err != nil {
 				return nil, err
 			}
@@ -197,7 +199,7 @@ func (r *Ruleset) loadRule(ctx context.Context, fs afs.Service, URL string) ([]*
 	return rules, nil
 }
 
-func loadRules(data []byte, ext string) ([]*Rule, error) {
+func loadLegacyRules(data []byte, ext string) ([]*Rule, error) {
 	var rules = make([]*Rule, 0)
 	switch ext {
 	case shared.YAMLExt:

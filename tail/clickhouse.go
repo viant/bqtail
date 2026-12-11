@@ -44,13 +44,18 @@ func (s *service) runClickHouseBatch(ctx context.Context, trigger string) error 
 	if url.Scheme(s.config.AsyncTaskURL, "") != "gs" || trigger != url.Join("gs://"+s.config.TriggerBucket, s.config.BatchPrefix, path.Base(trigger)) {
 		return fmt.Errorf("unexpected ClickHouse batch trigger location")
 	}
-	client, err := clickHouseClient()
-	if err != nil {
-		return err
-	}
 	state := url.Join(s.config.AsyncTaskURL, "clickhouse-state", name)
 	if verify {
+		client, err := clickHouseClient()
+		if err != nil {
+			return err
+		}
 		return client.Verify(ctx, s.fs, state)
+	}
+	// New provider/action workflows retain the same dispatcher window protocol.
+	var envelope workflowTrigger
+	if err := s.workflowRead(ctx, url.Join(s.config.AsyncTaskURL, name), &envelope); err == nil && envelope.WorkflowVersion != 0 {
+		return s.runWorkflow(ctx, envelope)
 	}
 	// Trigger objects carry only the window name. Load the destination from the task bucket.
 	windowURL := url.Join(s.config.AsyncTaskURL, name)
@@ -61,6 +66,25 @@ func (s *service) runClickHouseBatch(ctx context.Context, trigger string) error 
 	window, err := batch.GetWindow(ctx, windowURL, s.fs)
 	if err != nil {
 		return err
+	}
+	if window.Process == nil || window.Source == nil || window.URL != windowURL {
+		return fmt.Errorf("invalid ClickHouse window context")
+	}
+	if time.Now().Before(window.End.Add(shared.StorageListVisibilityDelayMs * time.Millisecond)) {
+		return fmt.Errorf("ClickHouse window is not due")
+	}
+	if window.WorkflowRule != nil {
+		rule := window.WorkflowRule
+		if rule.Batch != nil {
+			rule.Batch.Init()
+		}
+		if err := s.workflowCreate(ctx, batch.WorkflowSealURL(window.URL), map[string]bool{"Sealed": true}); err != nil {
+			return err
+		}
+		if err := s.batch.MatchWindowDataURLs(ctx, rule, window); err != nil {
+			return err
+		}
+		return s.startWorkflow(ctx, rule, window.Process, window)
 	}
 	if window.ClickHouse == nil || window.ClickHouseWhen == nil || window.Process == nil || window.Source == nil || window.URL != windowURL {
 		return fmt.Errorf("invalid ClickHouse batch window")
@@ -78,6 +102,10 @@ func (s *service) runClickHouseBatch(ctx context.Context, trigger string) error 
 			objects[i] = clickhouse.Object{URL: resource.URL, Bytes: resource.Bytes}
 		}
 		return objects, nil
+	}
+	client, err := clickHouseClient()
+	if err != nil {
+		return err
 	}
 	if err := client.Process(ctx, s.fs, state, window.Source.URL, *window.ClickHouse, list); err != nil {
 		return err

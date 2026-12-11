@@ -1,0 +1,40 @@
+# Both destinations read original GCS files. Existing BigQuery settings retain
+# their meaning; root success follows final BigQuery delivery and CH verification.
+Async: true
+When:
+  Prefix: /feeds/events/
+  Suffix: .parquet
+Batch:
+  Window:
+    DurationInSec: 10
+Dest:
+  Table: analytics.events
+  SourceFormat: PARQUET
+  Schema:
+    Autodetect: true
+  Transient:
+    Dataset: temp
+  ClickHouse:
+    Endpoint: https://clickhouse.example.net:8443
+    Target: ingest.events
+    IngestionMode: distributed_read
+    ExpectedEngine: Distributed
+    SourceBucket: source-example
+    ImmutableNames: true
+    Columns:
+      - Name: event_id
+        Type: Int64
+      - Name: event_time
+        Type: DateTime64(3, 'UTC')
+      - Name: account_id
+        Type: Int64
+OnSuccess:
+  - Action: clickhouse.query
+    Request:
+      SQL: >-
+        SELECT account_id, count() AS event_count
+        FROM $TempTable GROUP BY account_id
+      Dest: ingest.account_counts
+      Append: true
+    OnSuccess:
+      - Action: delete

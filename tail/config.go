@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-//Config represents a tail config
+// Config represents a tail config
 type Config struct {
 	base.Config
 	config.Ruleset
@@ -23,7 +23,7 @@ type Config struct {
 	Async *bool
 }
 
-//init initializes config
+// init initializes config
 func (c *Config) Init(ctx context.Context, fs afs.Service) error {
 	err := c.Config.Init(ctx)
 	if err != nil {
@@ -36,11 +36,19 @@ func (c *Config) Init(ctx context.Context, fs afs.Service) error {
 	return nil
 }
 
-//Match matches rule
+// Match matches rule
 func (c Config) Match(URL string) []*config.Rule {
 	matched := c.Ruleset.Match(URL)
 	if len(matched) > 0 {
 		for i := range matched {
+			if matched[i].UsesWorkflow() {
+				rule := *matched[i]
+				if rule.Dest != nil {
+					dest := *rule.Dest
+					rule.Dest = &dest
+				}
+				matched[i] = &rule
+			}
 			if c.Disabled != nil && *c.Disabled {
 				matched[i].Disabled = true
 			}
@@ -53,7 +61,7 @@ func (c Config) Match(URL string) []*config.Rule {
 	return matched
 }
 
-//TaskURL returns task URL
+// TaskURL returns task URL
 func (c Config) TaskURL(rule *config.Rule) string {
 	baseURL := c.SyncTaskURL
 	if rule.Async {
@@ -73,7 +81,7 @@ func (c *Config) initLoadedRules() {
 	}
 }
 
-//ReloadIfNeeded reloads rules if needed
+// ReloadIfNeeded reloads rules if needed
 func (c *Config) ReloadIfNeeded(ctx context.Context, fs afs.Service) error {
 	changed, err := c.Ruleset.ReloadIfNeeded(ctx, fs)
 	if err != nil {
@@ -85,7 +93,7 @@ func (c *Config) ReloadIfNeeded(ctx context.Context, fs afs.Service) error {
 	return err
 }
 
-//Validate checks if config is valid
+// Validate checks if config is valid
 func (c *Config) Validate() error {
 	err := c.Config.Validate()
 	if err != nil {
@@ -100,7 +108,7 @@ func (c *Config) Validate() error {
 	return c.Ruleset.Validate()
 }
 
-//NewConfigFromEnv creates config from env
+// NewConfigFromEnv creates config from env
 func NewConfigFromEnv(ctx context.Context, key string) (*Config, error) {
 	if key == "" {
 		return nil, errors.New("os env cfg key was empty")
@@ -122,7 +130,7 @@ func NewConfigFromEnv(ctx context.Context, key string) (*Config, error) {
 	return cfg, err
 }
 
-//NewConfigFromURL creates new config from URL
+// NewConfigFromURL creates new config from URL
 func NewConfigFromURL(ctx context.Context, URL string) (*Config, error) {
 	storageService := cache.Singleton(URL)
 	var data []byte
@@ -147,7 +155,7 @@ func NewConfigFromURL(ctx context.Context, URL string) (*Config, error) {
 	return cfg, err
 }
 
-//NewConfig creates a new config from env (json or URL)
+// NewConfig creates a new config from env (json or URL)
 func NewConfig(ctx context.Context, keyOrURL string) (*Config, error) {
 	if keyOrURL == "" {
 		return nil, fmt.Errorf("config keyOrURL was empty")

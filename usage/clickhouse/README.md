@@ -2,9 +2,48 @@
 
 Deploy the existing `BqTail` and scheduled `BqDispatch` Cloud Functions. A source finalize event makes BqTail register a GCS batch window and return. BqDispatch publishes a trigger for the due window. The subsequent BqTail invocation freezes the file list, submits bulk SQL, and records the acknowledgement. ClickHouse pulls Parquet directly from GCS. A later BqTail invocation verifies source coverage.
 
+## Additive destinations and actions
+
+Existing BigQuery rules keep their current path when no ClickHouse extension or action is present. Do not add a `Mode` or action-level `Service` selector.
+
+- [rule-additive.yaml](rule-additive.yaml): retain the existing BigQuery `Dest` fields and add `Dest.ClickHouse`. Both read original GCS inputs. Root success follows final BigQuery destination delivery and ClickHouse source verification. Its `clickhouse.query` example appends a summary before deleting the source.
+- [rule-bq-then-clickhouse.yaml](rule-bq-then-clickhouse.yaml): a normal BigQuery rule whose root success runs `clickhouse.load`. That action reads and verifies the same original GCS inputs, then its nested success deletes them. This is a sequential copy, not a copy of BigQuery-transformed rows.
+- For ClickHouse-only ingestion put only `ClickHouse` inside `Dest`; its own `Target` names the table. Keep `Dest.Table` exclusively for BigQuery. The pilot's old root `ClickHouse` spelling is accepted as an alias for new admissions; existing persisted pilot windows retain their legacy handler.
+
+`clickhouse.query` accepts an append-only `SELECT`, `Dest: database.table` and optional `Append: true`. `$TempTable` resolves to source columns filtered to that workflow's frozen ClickHouse chunk IDs, including multiple source directories. It never means the whole accumulated target. Existing `query`, `copy`, `export`, `drop` and SQL dialects remain BigQuery. A query following a `clickhouse.load` parent uses that load's ClickHouse context. Nested success/failure actions keep their dependencies; sibling actions can be submitted independently.
+
+New extension workflows persist a frozen rule, source generations and original event context before side effects. BigQuery keeps its own native jobs and completion polling; ClickHouse continuations use the existing GCS window/trigger mechanism and do not enter the BigQuery poller. Source ownership survives metadata updates and redelivery. A source-generation conflict holds the complete workflow instead of silently omitting a file. Keep rule file URLs and multi-rule entry order stable while their source generations are replayable; use a disjoint prefix for migration. Do not delete ownership/checkpoint state with the source files. Define operational state retention to exceed the redelivery/reconciliation horizon.
+
+Source deletion is generation-protected, reports actual failures, and waits for required source loads. The original objects must stay immutable through load, query and reconciliation. A known terminal load/action validation failure selects its failure hooks; a submitted operation with a lost acknowledgment is held for reconciliation, not automatically reinserted. Notifications remain at-least-once. BigQuery failure in a new combined workflow retains original inputs instead of running the legacy quarantine/subset-retry path; BigQuery-only recovery is unchanged.
+
+### Conservative defaults
+
+These are BqTail defaults applied field by field at rule decoding; they do not modify BigQuery settings or an in-flight frozen plan.
+
+| Omitted setting | Value |
+| --- | --- |
+| IngestionMode | coordinator_read |
+| Batch.MaxFiles / MaxBytes | 100 / 64 MiB compressed source |
+| MaxThreads / MaxInsertThreads | 2 / 1 |
+| MaxMemoryUsage | 1 GiB per query |
+| MaxExecutionTime | 60 seconds |
+| MinInsertBlockRows / MinInsertBlockBytes | 0 / 16 MiB uncompressed |
+
+Missing engine assertions and cluster names are resolved from the actual target before ClickHouse submission and frozen with the logical load. An explicit assertion is checked; there is no guessed cluster or automatic mode fallback. Discovery does not block BigQuery submission. Cluster modes require a Distributed target. Endpoint, target, source bucket, columns and immutable-name contract remain explicit. A file above the byte cap needs a larger explicit cap.
+
+An omitted outer Batch on a new ClickHouse-only rule uses a 10-second window. Adding ClickHouse to an unbatched BigQuery rule preserves per-file grouping. Existing outer BigQuery batches retain their configured grouping and window. Function deadlines must allow query execution plus preflight and checkpoint headroom; start with at least 180 seconds for the default 60-second query budget. Per-query memory/thread caps do not cap aggregate cluster concurrency.
+
+### Current boundaries and rollout
+
+Parquet source loads and append-only ClickHouse queries are supported. JSON/CSV/Avro BigQuery-only rules remain unchanged; they do not acquire ClickHouse format support automatically. New extension workflows reject OnLoad, rolling/cross-window groups, source move actions, SDK ForceSendFields/NullFields overrides, and ClickHouse action conditions. Combined BigQuery groups above 10,000 source URIs are rejected before submission because the legacy multi-part path is not verified. These restrictions are scoped to rules opting into the extension.
+
+Upgrade and verify all readers/executors for the rule scope before installing nested-provider rules: older readers can ignore `Dest.ClickHouse` and run existing source cleanup. An old action runner rejects `clickhouse.query`/`clickhouse.load`, protecting against silently routing those operations to BigQuery, but it does not solve the nested-destination rollout requirement. Handle old pending state and rollback at an explicit boundary. Keep the six shared pilot query tables and GLOBAL joins unchanged.
+
+The additive destination/action implementation has local regression, transport and race checks. The real-GCS performance numbers below belong to the earlier loader revision; they are not a live-cluster benchmark of the new coordination path.
+
 ## Configuration
 
-Choose one example for each feed. [rule-distributed.yaml](rule-distributed.yaml) contains the distributed-read settings used in the shorter-window benchmark. [rule.yaml](rule.yaml) retains the conservative local `MergeTree` example. Replace the example feed, bucket, endpoint, cluster, target and column schema before installing a rule; the benchmark's temporary infrastructure has been removed.
+Choose one example for each feed. The two original root-level examples below are compatibility examples; prefer the nested destination/action examples above for new rules. [rule-distributed.yaml](rule-distributed.yaml) contains the distributed-read settings used in the shorter-window benchmark. [rule.yaml](rule.yaml) retains the conservative local `MergeTree` example. Replace the example feed, bucket, endpoint, cluster, target and column schema before installing a rule; the benchmark's temporary infrastructure has been removed.
 
 1. Add the chosen rule to the existing BqTail `RulesURL`. Deploy a GCS finalize trigger for the source bucket and the existing operational trigger bucket. Scope the rule to one immutable feed and ensure that no other enabled rule matches it. Each batch window discovers files in one directory. Use literal directory segments and unique filenames. Enforce immutability and retain objects through verification and reconciliation.
 2. Precreate the Distributed wrapper and matching backing tables for `rule-distributed.yaml`, as described below. [table.sql](table.sql) matches the local target in `rule.yaml`. Use a stable HTTPS endpoint so verification can see acknowledged inserts. Give the ClickHouse identity INSERT and audit-column read privileges. Set `ClickHouse.GCSCollection` to a named collection with scoped source access, or leave it empty to use the server's existing authentication for the source URL. Without matching server credentials, only publicly readable objects can be loaded in that mode. Provide `BQTAIL_CH_USER` and `BQTAIL_CH_PASSWORD` to BqTail using its secret-backed runtime configuration.

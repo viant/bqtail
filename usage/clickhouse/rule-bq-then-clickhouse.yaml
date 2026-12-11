@@ -1,0 +1,54 @@
+# Sequential ETL: BigQuery finishes its normal load/copy first; ClickHouse then
+# reads the same original Parquet files; successful verification permits deletion.
+# Requires upgraded BqTail/BqDispatch readers and a function timeout >= 180s.
+Async: true
+When:
+  Prefix: /feeds/events/
+  Suffix: .parquet
+Batch:
+  Window:
+    DurationInSec: 60
+Dest:
+  Table: analytics.events
+  SourceFormat: PARQUET
+  Schema:
+    Autodetect: true
+  Transient:
+    Dataset: temp
+OnSuccess:
+  - Action: clickhouse.load
+    Request:
+      ClickHouse:
+        Endpoint: https://clickhouse.example.net:8443
+        Target: ingest.events
+        IngestionMode: distributed_read
+        ExpectedEngine: Distributed
+        # Cluster is discovered from the existing Distributed target if omitted.
+        SourceBucket: source-example
+        ImmutableNames: true
+        Columns:
+          - Name: event_id
+            Type: Int64
+          - Name: event_time
+            Type: DateTime64(3, 'UTC')
+          - Name: account_id
+            Type: Int64
+    OnSuccess:
+      - Action: delete
+    OnFailure:
+      - Action: notify
+        Request:
+          Channels: ['#e2e']
+          From: BqTail
+          Title: ClickHouse ingestion failed
+          Message: '$Error'
+OnFailure:
+  - Action: notify
+    Request:
+      Channels: ['#e2e']
+      From: BqTail
+      Title: BigQuery ingestion failed
+      Message: '$Error'
+Info:
+  Workflow: BigQuery then ClickHouse
+  Description: Copy original GCS inputs to ClickHouse after BigQuery delivery.

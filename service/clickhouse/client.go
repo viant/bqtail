@@ -32,54 +32,99 @@ func NewClient(user, pass string) (*Client, error) {
 }
 
 func (c *Client) checkEngine(ctx context.Context, d Destination, id string) error {
+	_, err := c.Resolve(ctx, d, id)
+	return err
+}
+
+// Resolve discovers omitted assertions and verifies explicit ones.
+// Persist its return value at activation so pending writes can recheck the same target.
+func (c *Client) Resolve(ctx context.Context, d Destination, id string) (Destination, error) {
+	if err := d.ValidateConfig(); err != nil {
+		return Destination{}, err
+	}
+	if d.IngestionMode == "" {
+		d.IngestionMode = "coordinator_read"
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	database, table, _ := strings.Cut(d.Target, ".")
-	actual, err := c.query(ctx, d, id+"-engine", "SELECT engine FROM system.tables WHERE database = "+
-		literal(database)+" AND name = "+literal(table)+" FORMAT TabSeparatedRaw", nil)
+	from := " FROM system.tables WHERE database = " + literal(database) + " AND name = " + literal(table) + " FORMAT TabSeparatedRaw"
+	actual, err := c.query(ctx, d, id+"-engine", "SELECT engine"+from, nil)
 	if err != nil {
-		return err
+		return Destination{}, err
 	}
-	if strings.TrimSpace(actual) != d.ExpectedEngine {
-		return fmt.Errorf("target engine does not match expected_engine for batch %s", id)
+	engine := strings.TrimSpace(actual)
+	if engine == "" || (d.ExpectedEngine != "" && engine != d.ExpectedEngine) {
+		return Destination{}, fmt.Errorf("target engine does not match expected_engine for batch %s", id)
 	}
-	if d.IngestionMode == "distributed_read" || d.IngestionMode == "shard_local" {
-		engine, err := c.queryWithLimit(ctx, d, id+"-cluster", "SELECT engine_full FROM system.tables WHERE database = "+
-			literal(database)+" AND name = "+literal(table)+" FORMAT TabSeparatedRaw", nil, 1<<20)
+	d.ExpectedEngine = engine
+	if d.clusterRead() {
+		if engine != "Distributed" {
+			return Destination{}, fmt.Errorf("cluster reads require a Distributed target")
+		}
+		definition, err := c.queryWithLimit(ctx, d, id+"-cluster", "SELECT engine_full"+from, nil, 1<<20)
 		if err != nil {
-			return err
+			return Destination{}, err
 		}
-		first, _, ok := strings.Cut(strings.TrimPrefix(engine, "Distributed("), ",")
-		cluster := strings.Trim(strings.TrimSpace(first), "'`")
-		if strings.Contains(cluster, "{") {
-			raw, err := c.queryWithLimit(ctx, d, id+"-macros", "SELECT macro, substitution FROM system.macros FORMAT JSONEachRow", nil, 1<<20)
-			if err != nil {
-				return err
-			}
-			macros := make(map[string]string)
-			decoder := json.NewDecoder(strings.NewReader(raw))
-			for decoder.More() {
-				var macro struct{ Macro, Substitution string }
-				if err := decoder.Decode(&macro); err != nil {
-					return fmt.Errorf("could not decode target cluster macros")
-				}
-				macros[macro.Macro] = macro.Substitution
-			}
-			for range 100 {
-				previous := cluster
-				for name, value := range macros {
-					cluster = strings.ReplaceAll(cluster, "{"+name+"}", value)
-				}
-				if cluster == previous || !strings.Contains(cluster, "{") {
-					break
-				}
-			}
+		cluster, err := c.targetCluster(ctx, d, id, definition)
+		if err != nil {
+			return Destination{}, err
 		}
-		if !ok || cluster != d.Cluster {
-			return fmt.Errorf("target cluster does not match configured cluster")
+		if d.Cluster != "" && d.Cluster != cluster {
+			return Destination{}, fmt.Errorf("target cluster does not match configured cluster")
+		}
+		d.Cluster = cluster
+	}
+	if err := d.Validate(); err != nil {
+		return Destination{}, err
+	}
+	return d, nil
+}
+
+// Accept only a literal or identifier as the complete first Distributed argument.
+var distributedCluster = regexp.MustCompile("^Distributed\\s*\\(\\s*(?:'([^']+)'|`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))\\s*,")
+var clusterMacro = regexp.MustCompile(`\{([A-Za-z0-9_.-]+)\}`)
+
+func (c *Client) targetCluster(ctx context.Context, d Destination, id, definition string) (string, error) {
+	first := distributedCluster.FindStringSubmatch(strings.TrimSpace(definition))
+	if first == nil {
+		return "", fmt.Errorf("unsupported Distributed cluster argument")
+	}
+	cluster := first[1] + first[2] + first[3]
+	if strings.Contains(cluster, "{") {
+		raw, err := c.queryWithLimit(ctx, d, id+"-macros", "SELECT macro, substitution FROM system.macros FORMAT JSONEachRow", nil, 1<<20)
+		if err != nil {
+			return "", err
+		}
+		macros := make(map[string]string)
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		for {
+			var row struct{ Macro, Substitution string }
+			err := decoder.Decode(&row)
+			if err == io.EOF {
+				break
+			}
+			if _, exists := macros[row.Macro]; err != nil || row.Macro == "" || exists {
+				return "", fmt.Errorf("invalid target cluster macros")
+			}
+			macros[row.Macro] = row.Substitution
+		}
+		for range 100 {
+			match := clusterMacro.FindStringSubmatchIndex(cluster)
+			if match == nil {
+				break
+			}
+			value, ok := macros[cluster[match[2]:match[3]]]
+			if !ok || len(cluster)-(match[1]-match[0])+len(value) > 1<<20 {
+				return "", fmt.Errorf("could not resolve target cluster macro")
+			}
+			cluster = cluster[:match[0]] + value + cluster[match[1]:]
 		}
 	}
-	return nil
+	if !identifier.MatchString(cluster) {
+		return "", fmt.Errorf("target cluster is not a supported identifier")
+	}
+	return cluster, nil
 }
 
 func (c *Client) insert(ctx context.Context, d Destination, bucket, prefix, id string, names []string) error {

@@ -40,15 +40,19 @@ type service struct {
 }
 
 // addLocationFile tracks parent locations for a batch
-func (s *service) addLocationFile(ctx context.Context, window *Window, location string) error {
+func (s *service) addLocationFile(ctx context.Context, window *Window, location string, workflow ...bool) error {
+	strict := len(workflow) > 0 && workflow[0]
 	locationFile := fmt.Sprintf("%v%v", base.Hash(location), shared.LocationExt)
 	URL := strings.Replace(window.URL, shared.WindowExt, "/"+locationFile, 1)
 	if ok, _ := s.fs.Exists(ctx, URL, option.NewObjectKind(true)); ok {
 		return nil
 	}
 	err := s.fs.Upload(ctx, URL, file.DefaultDirOsMode, strings.NewReader(location), option.NewGeneration(true, 0))
-	if isPreConditionError(err) || isRateError(err) {
+	if isPreConditionError(err) || (!strict && isRateError(err)) {
 		err = nil
+	}
+	if strict {
+		return err
 	}
 	return nil
 }
@@ -80,17 +84,27 @@ func (s *service) tryAcquireWindow(ctx context.Context, process *stage.Process, 
 	}
 
 	suffixRaw := process.DestTable + rule.When.Suffix + pattenHash + groupKey + ext
+	if rule.UsesWorkflow() {
+		suffixRaw += rule.Identity()
+	}
 
 	if !rule.Batch.MultiPath {
 		suffixRaw += parentURL
 	}
 	windowDest = fmt.Sprintf("%v_%v", process.DestTable, base.Hash(suffixRaw))
-	if rule.ClickHouse != nil {
+	if rule.UsesWorkflow() {
+		start := rule.Batch.WindowEndTime(process.Source.Time).Add(-rule.Batch.Window.Duration)
+		windowDest += "_" + strconv.FormatInt(start.Unix(), 10)
+	}
+	if rule.ClickHouse != nil || rule.UsesWorkflow() {
 		windowDest = shared.ClickHouseWindowPrefix + windowDest
 	}
 	taskURL := s.taskURLProvider(rule)
 	batch := rule.Batch
 	windowURL := batch.WindowURL(taskURL, windowDest, process.Source.Time)
+	if err := s.checkWorkflowWindowOpen(ctx, rule, windowURL); err != nil {
+		return nil, err
+	}
 	exists, _ := s.fs.Exists(ctx, windowURL, option.NewObjectKind(true))
 
 	endTime := batch.WindowEndTime(process.Source.Time)
@@ -99,7 +113,10 @@ func (s *service) tryAcquireWindow(ctx context.Context, process *stage.Process, 
 	if exists {
 		window = NewWindow(process, startTime, endTime, windowURL)
 		if rule.Batch.MultiPath {
-			err = s.addLocationFile(ctx, window, parentURL)
+			err = s.addLocationFile(ctx, window, parentURL, rule.UsesWorkflow())
+		}
+		if err == nil {
+			err = s.checkWorkflowWindowOpen(ctx, rule, windowURL)
 		}
 		return &Info{OwnerEventID: window.EventID, WindowURL: windowURL}, err
 	}
@@ -111,6 +128,9 @@ func (s *service) tryAcquireWindow(ctx context.Context, process *stage.Process, 
 		}
 	}
 	window = NewWindow(process, startTime, endTime, windowURL)
+	if rule.UsesWorkflow() {
+		window.WorkflowRule = rule
+	}
 	if rule.ClickHouse != nil {
 		window.ClickHouse = rule.ClickHouse
 		window.ClickHouseWhen = &rule.When
@@ -120,17 +140,26 @@ func (s *service) tryAcquireWindow(ctx context.Context, process *stage.Process, 
 
 	//If file does exists by  Exists operation, try to upload batch file,
 	//if there is a race condition ignore precondition or rate limit it means batch file exists, - ignore error and quite
-	if isPreConditionError(err) || (rule.ClickHouse == nil && isRateError(err)) {
+	if isPreConditionError(err) || (rule.ClickHouse == nil && !rule.UsesWorkflow() && isRateError(err)) {
 		window := NewWindow(process, startTime, endTime, windowURL)
 		if rule.Batch.MultiPath {
-			if err = s.addLocationFile(ctx, window, parentURL); err != nil {
+			if err = s.addLocationFile(ctx, window, parentURL, rule.UsesWorkflow()); err != nil {
 				return nil, err
 			}
 		}
+		if err := s.checkWorkflowWindowOpen(ctx, rule, windowURL); err != nil {
+			return nil, err
+		}
 		return &Info{OwnerEventID: window.EventID, WindowURL: windowURL}, nil
 	}
+	if rule.UsesWorkflow() && err != nil {
+		return nil, err
+	}
 	if rule.Batch.MultiPath {
-		err = s.addLocationFile(ctx, window, parentURL)
+		err = s.addLocationFile(ctx, window, parentURL, rule.UsesWorkflow())
+	}
+	if err == nil {
+		err = s.checkWorkflowWindowOpen(ctx, rule, windowURL)
 	}
 	return &Info{Window: window}, err
 }
@@ -197,11 +226,19 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 		return errors.Wrapf(err, "failed to list batch %v data files", baseURL)
 	}
 	for _, object := range objects {
-		if rule.ClickHouse != nil && object.IsDir() {
+		if (rule.ClickHouse != nil || rule.UsesWorkflow()) && object.IsDir() {
 			continue
 		}
 		if rule.HasMatch(object.URL()) {
-			source := stage.NewSource(object.URL(), object.ModTime())
+			candidateTime := object.ModTime()
+			if rule.UsesWorkflow() {
+				var err error
+				candidateTime, err = base.ObjectCreatedTime(object)
+				if err != nil {
+					return err
+				}
+			}
+			source := stage.NewSource(object.URL(), candidateTime)
 			if windowGroupKey != "" {
 				params, err := rule.Dest.Params(object.URL())
 				if err != nil {
@@ -219,7 +256,7 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 			if windowGroupKey != "" {
 				modSource = windowGroupKey
 			}
-			if rule.ClickHouse == nil {
+			if rule.HasBigQuery() {
 				table, err := rule.Dest.ExpandTableWithModSource(rule.Dest.Table, source, modSource)
 				if err != nil {
 					return errors.Wrapf(err, "failed to expand table: %v", rule.Dest.Table)
@@ -228,15 +265,15 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 					continue
 				}
 			}
-			if object.ModTime().After(window.End) || object.ModTime().Equal(window.End) {
+			if candidateTime.After(window.End) || candidateTime.Equal(window.End) {
 				continue
 			}
-			if object.ModTime().Before(window.Start) {
+			if candidateTime.Before(window.Start) {
 				continue
 			}
 			*result = append(*result, object.URL())
 			resource := &Resource{URL: object.URL(), ModTime: object.ModTime()}
-			if rule.ClickHouse != nil {
+			if rule.ClickHouse != nil || rule.UsesWorkflow() {
 				resource.Bytes = object.Size()
 			}
 			window.Resources = append(window.Resources, resource)
@@ -275,4 +312,18 @@ func New(batchURLProvider func(rule *config.Rule) string, storageService afs.Ser
 		taskURLProvider: batchURLProvider,
 		fs:              storageService,
 	}
+}
+
+func (s *service) checkWorkflowWindowOpen(ctx context.Context, r *config.Rule, window string) error {
+	if !r.UsesWorkflow() {
+		return nil
+	}
+	sealed, err := s.fs.Exists(ctx, WorkflowSealURL(window), option.NewObjectKind(true))
+	if err != nil {
+		return err
+	}
+	if sealed {
+		return fmt.Errorf("workflow admission window is sealed; retry the source event or reconcile late membership: %s", window)
+	}
+	return nil
 }

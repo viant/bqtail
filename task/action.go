@@ -15,7 +15,7 @@ import (
 	"strings"
 )
 
-//Action represents route action
+// Action represents route action
 type Action struct {
 	Action string `json:",omitempty"`
 	When   *When  `json:",omitempty"`
@@ -26,7 +26,7 @@ type Action struct {
 	*Actions       `json:",omitempty"`
 }
 
-//Clone clones actions
+// Clone clones actions
 func (a Action) Clone() *Action {
 	result := &Action{
 		Action:         a.Action,
@@ -41,7 +41,7 @@ func (a Action) Clone() *Action {
 	return result
 }
 
-//Init initialises action
+// Init initialises action
 func (a *Action) Init(ctx context.Context, fs afs.Service) error {
 	if a.Request == nil {
 		a.Request = make(map[string]interface{})
@@ -75,7 +75,7 @@ func (a *Action) Init(ctx context.Context, fs afs.Service) error {
 			return err
 		}
 	}
-	if a.Action == shared.ActionQuery {
+	if a.Action == shared.ActionQuery || a.Action == shared.ActionClickHouseQuery {
 		if err := loadResource(ctx, a, fs, "SQL", "SQLURL"); err != nil {
 			return err
 		}
@@ -94,12 +94,12 @@ func (a *Action) Init(ctx context.Context, fs afs.Service) error {
 	return a.Actions.Init(ctx, fs)
 }
 
-//ServiceRequest returns a service request
+// ServiceRequest returns a service request
 func (a Action) ServiceRequest() interface{} {
 	return a.serviceRequest
 }
 
-//RequestValue returns request value for supplied key
+// RequestValue returns request value for supplied key
 func (a Action) RequestValue(key string) interface{} {
 	if len(a.Request) == 0 {
 		return nil
@@ -117,7 +117,7 @@ func (a Action) RequestValue(key string) interface{} {
 	return ""
 }
 
-//RequestStringValue returns request string value for supplied key
+// RequestStringValue returns request string value for supplied key
 func (a Action) RequestStringValue(key string) string {
 	value := a.RequestValue(key)
 	if value == nil {
@@ -126,7 +126,7 @@ func (a Action) RequestStringValue(key string) string {
 	return toolbox.AsString(value)
 }
 
-//SetRequest set request for supplied req instance
+// SetRequest set request for supplied req instance
 func (a *Action) SetRequest(req interface{}) error {
 	var err error
 	if aMap, ok := req.(map[string]interface{}); ok {
@@ -139,7 +139,7 @@ func (a *Action) SetRequest(req interface{}) error {
 	return err
 }
 
-//Expand creates a new expanded action with expander
+// Expand creates a new expanded action with expander
 func (a Action) Expand(root *stage.Process, expander data.Map) *Action {
 	var step *activity.Meta
 	if root != nil {
@@ -165,7 +165,7 @@ func (a Action) Expand(root *stage.Process, expander data.Map) *Action {
 	return result
 }
 
-//JobReference returns a job reference
+// JobReference returns a job reference
 func (a Action) JobReference() *bigquery.JobReference {
 	return &bigquery.JobReference{
 		Location:  a.Meta.Region,
@@ -174,14 +174,14 @@ func (a Action) JobReference() *bigquery.JobReference {
 	}
 }
 
-//NewAction creates a new action for supplied name, action
+// NewAction creates a new action for supplied name, action
 func NewAction(action string, req interface{}) (*Action, error) {
 	result := &Action{Action: action}
 	err := result.SetRequest(req)
 	return result, err
 }
 
-//NewActionFromURL create a new actions from URL
+// NewActionFromURL create a new actions from URL
 func NewActionFromURL(ctx context.Context, fs afs.Service, URL string) (action *Action, err error) {
 	err = base.RunWithRetries(func() error {
 		action, err = newActionFromURL(fs, ctx, URL)

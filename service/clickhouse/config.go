@@ -51,7 +51,20 @@ type Settings struct {
 	InsertQuorum        int   `yaml:"insert_quorum"`
 }
 
+// Validate checks a fully resolved destination, including one read from a manifest.
 func (d Destination) Validate() error {
+	if d.ExpectedEngine == "" || (d.clusterRead() && d.Cluster == "") {
+		return fmt.Errorf("ClickHouse engine and cluster must be resolved before processing")
+	}
+	return d.ValidateConfig()
+}
+
+func (d Destination) clusterRead() bool {
+	return d.IngestionMode == "distributed_read" || d.IngestionMode == "shard_local"
+}
+
+// ValidateConfig checks a candidate before engine and cluster discovery.
+func (d Destination) ValidateConfig() error {
 	endpoint, err := url.Parse(d.Endpoint)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil ||
 		endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") {
@@ -74,7 +87,7 @@ func (d Destination) Validate() error {
 			return fmt.Errorf("cluster is only used with distributed_read or shard_local")
 		}
 	case "distributed_read", "shard_local":
-		if !identifier.MatchString(d.Cluster) || d.ExpectedEngine != "Distributed" {
+		if (d.Cluster != "" && !identifier.MatchString(d.Cluster)) || (d.ExpectedEngine != "" && d.ExpectedEngine != "Distributed") {
 			return fmt.Errorf("cluster reads require a cluster identifier and a Distributed target")
 		}
 	default:
@@ -84,21 +97,20 @@ func (d Destination) Validate() error {
 		return fmt.Errorf("shard_local requires a direct s3Cluster source; gcs_read_view prevents local-write optimization")
 	}
 	switch d.ExpectedEngine {
-	case "MergeTree", "ReplicatedMergeTree", "Distributed":
+	case "", "MergeTree", "ReplicatedMergeTree", "Distributed":
 	default:
 		return fmt.Errorf("unsupported expected_engine")
 	}
-	if d.Batch.MaxFiles < 1 || d.Batch.MaxFiles > 1000 || d.Batch.MaxBytes <= 0 {
-		return fmt.Errorf("invalid batch limits")
+	if d.InsertSettings.InsertQuorum > 0 && (d.clusterRead() || (d.ExpectedEngine != "" && d.ExpectedEngine != "ReplicatedMergeTree")) {
+		return fmt.Errorf("insert_quorum requires a ReplicatedMergeTree target")
 	}
-	s := d.InsertSettings
-	if s.MaxThreads < 1 || s.MaxThreads > 64 || s.MaxInsertThreads < 1 || s.MaxInsertThreads > 32 ||
-		s.MaxMemoryUsage <= 0 || s.MaxExecutionTime < 1 || s.MaxExecutionTime > 1800 ||
-		(s.MinInsertBlockRows != nil && *s.MinInsertBlockRows < 0) || s.MinInsertBlockBytes < 0 ||
-		s.InsertQuorum < 0 || (s.InsertQuorum > 0 && d.ExpectedEngine != "ReplicatedMergeTree") {
-		return fmt.Errorf("invalid insert settings")
+	if err := d.ValidateSettings(); err != nil {
+		return err
 	}
-	seen := map[string]bool{"_ingest_batch_id": true, "_source_path": true, "_path": true}
+	seen := map[string]bool{"_ingest_batch_id": true, "_source_path": true, "_path": true, "_file": true}
+	if d.GCSReadView != "" {
+		seen["source_file"] = true
+	}
 	for _, c := range d.Columns {
 		if !identifier.MatchString(c.Name) || seen[c.Name] || strings.TrimSpace(c.Type) == "" || !typeName.MatchString(c.Type) {
 			return fmt.Errorf("invalid or repeated source column")
@@ -107,6 +119,21 @@ func (d Destination) Validate() error {
 	}
 	if len(d.Columns) == 0 {
 		return fmt.Errorf("source columns are required")
+	}
+	return nil
+}
+
+// ValidateSettings checks the numeric limits independently of target metadata.
+func (d Destination) ValidateSettings() error {
+	if d.Batch.MaxFiles < 1 || d.Batch.MaxFiles > 1000 || d.Batch.MaxBytes <= 0 {
+		return fmt.Errorf("invalid batch limits")
+	}
+	s := d.InsertSettings
+	if s.MaxThreads < 1 || s.MaxThreads > 64 || s.MaxInsertThreads < 1 || s.MaxInsertThreads > 32 ||
+		s.MaxMemoryUsage <= 0 || s.MaxExecutionTime < 1 || s.MaxExecutionTime > 1800 ||
+		(s.MinInsertBlockRows != nil && *s.MinInsertBlockRows < 0) || s.MinInsertBlockBytes < 0 ||
+		s.InsertQuorum < 0 {
+		return fmt.Errorf("invalid insert settings")
 	}
 	return nil
 }
