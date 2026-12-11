@@ -7,28 +7,29 @@ When:
 Batch:
   Window:
     DurationInSec: 10
-ClickHouse:
-  IngestionMode: distributed_read
-  Cluster: poc
-  Endpoint: https://clickhouse.example.net:8443
-  Target: ingest.events
-  ExpectedEngine: Distributed
-  SourceBucket: source-example
-  ImmutableNames: true
-  Columns:
-    - Name: event_id
-      Type: UInt64
-    - Name: event_time
-      Type: DateTime64(3, 'UTC')
-    - Name: account_id
-      Type: UInt64
-  Batch:
-    MaxFiles: 1000
-    MaxBytes: 1073741824
-  InsertSettings:
-    MaxThreads: 16
-    MaxInsertThreads: 8
-    MaxMemoryUsage: 34359738368
-    MaxExecutionTime: 120
-    MinInsertBlockRows: 0
-    MinInsertBlockBytes: 536870912
+Dest:
+  ClickHouse:
+    IngestionMode: distributed_read
+    Cluster: poc
+    Endpoint: https://clickhouse.example.net:8443
+    Target: ingest.events
+    ExpectedEngine: Distributed
+    SourceBucket: source-example
+    ImmutableNames: true
+    Columns:
+      - Name: event_id
+        Type: UInt64
+      - Name: event_time
+        Type: DateTime64(3, 'UTC')
+      - Name: account_id
+        Type: UInt64
+    Batch:
+      MaxFiles: 1000
+      MaxBytes: 1073741824
+    InsertSettings:
+      MaxThreads: 16
+      MaxInsertThreads: 8
+      MaxMemoryUsage: 34359738368
+      MaxExecutionTime: 120
+      MinInsertBlockRows: 0
+      MinInsertBlockBytes: 536870912

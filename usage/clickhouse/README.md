@@ -8,7 +8,7 @@ Existing BigQuery rules keep their current path when no ClickHouse extension or 
 
 - [rule-additive.yaml](rule-additive.yaml): retain the existing BigQuery `Dest` fields and add `Dest.ClickHouse`. Both read original GCS inputs. Root success follows final BigQuery destination delivery and ClickHouse source verification. Its `clickhouse.query` example appends a summary before deleting the source.
 - [rule-bq-then-clickhouse.yaml](rule-bq-then-clickhouse.yaml): a normal BigQuery rule whose root success runs `clickhouse.load`. That action reads and verifies the same original GCS inputs, then its nested success deletes them. This is a sequential copy, not a copy of BigQuery-transformed rows.
-- For ClickHouse-only ingestion put only `ClickHouse` inside `Dest`; its own `Target` names the table. Keep `Dest.Table` exclusively for BigQuery. The pilot's old root `ClickHouse` spelling is accepted as an alias for new admissions; existing persisted pilot windows retain their legacy handler.
+- For ClickHouse-only ingestion put only `ClickHouse` inside `Dest`; its own `Target` names the table. Keep `Dest.Table` exclusively for BigQuery. Root-level `ClickHouse` is rejected with an error directing the rule author to `Dest.ClickHouse`. Older pilot windows are unsupported; reconcile and retire them before upgrading.
 
 `clickhouse.query` accepts an append-only `SELECT`, `Dest: database.table` and optional `Append: true`. `$TempTable` resolves to source columns filtered to that workflow's frozen ClickHouse chunk IDs, including multiple source directories. It never means the whole accumulated target. Existing `query`, `copy`, `export`, `drop` and SQL dialects remain BigQuery. A query following a `clickhouse.load` parent uses that load's ClickHouse context. Nested success/failure actions keep their dependencies; sibling actions can be submitted independently.
 
@@ -43,7 +43,7 @@ The additive destination/action implementation has local regression, transport a
 
 ## Configuration
 
-Choose one example for each feed. The two original root-level examples below are compatibility examples; prefer the nested destination/action examples above for new rules. [rule-distributed.yaml](rule-distributed.yaml) contains the distributed-read settings used in the shorter-window benchmark. [rule.yaml](rule.yaml) retains the conservative local `MergeTree` example. Replace the example feed, bucket, endpoint, cluster, target and column schema before installing a rule; the benchmark's temporary infrastructure has been removed.
+Choose one example for each feed. All destination examples use `Dest.ClickHouse`; load actions use `Request.ClickHouse`. [rule-distributed.yaml](rule-distributed.yaml) contains the distributed-read settings used in the shorter-window benchmark. [rule.yaml](rule.yaml) retains the conservative local `MergeTree` example. Replace the example feed, bucket, endpoint, cluster, target and column schema before installing a rule; the benchmark's temporary infrastructure has been removed.
 
 1. Add the chosen rule to the existing BqTail `RulesURL`. Deploy a GCS finalize trigger for the source bucket and the existing operational trigger bucket. Scope the rule to one immutable feed and ensure that no other enabled rule matches it. Each batch window discovers files in one directory. Use literal directory segments and unique filenames. Enforce immutability and retain objects through verification and reconciliation.
 2. Precreate the Distributed wrapper and matching backing tables for `rule-distributed.yaml`, as described below. [table.sql](table.sql) matches the local target in `rule.yaml`. Use a stable HTTPS endpoint so verification can see acknowledged inserts. Give the ClickHouse identity INSERT and audit-column read privileges. Set `ClickHouse.GCSCollection` to a named collection with scoped source access, or leave it empty to use the server's existing authentication for the source URL. Without matching server credentials, only publicly readable objects can be loaded in that mode. Provide `BQTAIL_CH_USER` and `BQTAIL_CH_PASSWORD` to BqTail using its secret-backed runtime configuration.
@@ -107,12 +107,13 @@ These are BqTail configuration values. Each maps to ClickHouse SQL as follows.
 ClickHouse documents the underlying [cluster source function](https://clickhouse.com/docs/sql-reference/table-functions/s3Cluster) and [parallel_distributed_insert_select setting](https://clickhouse.com/docs/operations/settings/settings#parallel_distributed_insert_select).
 
 
-Omitting `ClickHouse.IngestionMode` keeps `coordinator_read`, which reads GCS on the initiating node and routes rows with the destination table's sharding key.
+Omitting `Dest.ClickHouse.IngestionMode` keeps `coordinator_read`, which reads GCS on the initiating node and routes rows with the destination table's sharding key.
 
 ```yaml
-ClickHouse:
-  IngestionMode: distributed_read
-  Cluster: poc
+Dest:
+  ClickHouse:
+    IngestionMode: distributed_read
+    Cluster: poc
 ```
 
 `distributed_read` uses `s3Cluster()` to distribute GCS reads, gathers the results at the coordinator, and routes rows through the Distributed target's sharding key. `shard_local` uses `s3Cluster()` and mode 2 to insert on the reading shard. File assignment determines row placement in `shard_local`, so queries requiring a sharding-key placement guarantee should use `coordinator_read` or `distributed_read`. Keep GLOBAL joins where related feeds use different placement.

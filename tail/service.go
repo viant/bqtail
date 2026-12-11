@@ -125,7 +125,7 @@ func (s *service) tail(ctx context.Context, request *contract.Request, response 
 	if rule.UsesWorkflow() && !rule.Async {
 		return fmt.Errorf("ClickHouse workflow cannot run under a synchronous global override")
 	}
-	if (rule.ClickHouse != nil || rule.UsesWorkflow()) && url.Scheme(s.config.AsyncTaskURL, "") != gs.Scheme {
+	if rule.UsesWorkflow() && url.Scheme(s.config.AsyncTaskURL, "") != gs.Scheme {
 		return fmt.Errorf("ClickHouse requires a GCS AsyncTaskURL")
 	}
 	generation := option.NewGeneration(true, 0)
@@ -135,7 +135,7 @@ func (s *service) tail(ctx context.Context, request *contract.Request, response 
 	}
 	source, err := s.fs.Object(ctx, request.SourceURL, objectOptions...)
 	if err != nil {
-		if rule.ClickHouse != nil || rule.UsesWorkflow() {
+		if rule.UsesWorkflow() {
 			exists, checkErr := s.fs.Exists(ctx, request.SourceURL, option.NewObjectKind(true))
 			if checkErr != nil || exists {
 				return err
@@ -373,7 +373,7 @@ func (s *service) runLoadProcess(ctx context.Context, request *contract.Request,
 	if processJob.Rule = s.config.Rule(ctx, processJob.RuleURL); processJob.Rule == nil {
 		return errors.Errorf("failed to lookup rule: '%v'", processJob.RuleURL)
 	}
-	if processJob.Rule.ClickHouse != nil || processJob.Rule.UsesWorkflow() {
+	if processJob.Rule.UsesWorkflow() {
 		response.Retriable = true
 		return fmt.Errorf("BigQuery load process requires its original rule: %s", processJob.RuleURL)
 	}
@@ -574,7 +574,7 @@ func (s *service) runBatch(ctx context.Context, request *contract.Request, respo
 		response.Retriable = true
 		return fmt.Errorf("batch rule was not found for %v", window.RuleURL)
 	}
-	if rule.ClickHouse != nil || rule.UsesWorkflow() {
+	if rule.UsesWorkflow() {
 		response.Retriable = true
 		return fmt.Errorf("BigQuery batch requires its original rule: %s", window.RuleURL)
 	}

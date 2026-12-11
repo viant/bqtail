@@ -220,6 +220,9 @@ func loadLegacyRules(data []byte, ext string) ([]*Rule, error) {
 	default:
 		rule := &Rule{}
 		if err := json.Unmarshal(data, rule); err != nil {
+			if errors.Is(err, errRootClickHouse) {
+				return nil, err
+			}
 			err = json.Unmarshal(data, &rules)
 			return rules, err
 		}

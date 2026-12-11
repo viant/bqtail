@@ -6,28 +6,29 @@ When:
 Batch:
   Window:
     DurationInSec: 60
-ClickHouse:
-  IngestionMode: coordinator_read
-  Endpoint: https://clickhouse.example.net:8443
-  Target: ingest.events_local
-  ExpectedEngine: MergeTree
-  GCSCollection: bqtail_gcs
-  SourceBucket: source-example
-  ImmutableNames: true
-  Columns:
-    - Name: event_id
-      Type: UInt64
-    - Name: event_time
-      Type: DateTime64(3, 'UTC')
-    - Name: account_id
-      Type: UInt64
-  Batch:
-    MaxFiles: 250
-    MaxBytes: 536870912
-  InsertSettings:
-    MaxThreads: 4
-    MaxInsertThreads: 2
-    MaxMemoryUsage: 4294967296
-    MaxExecutionTime: 120
-    MinInsertBlockRows: 0
-    MinInsertBlockBytes: 67108864
+Dest:
+  ClickHouse:
+    IngestionMode: coordinator_read
+    Endpoint: https://clickhouse.example.net:8443
+    Target: ingest.events_local
+    ExpectedEngine: MergeTree
+    GCSCollection: bqtail_gcs
+    SourceBucket: source-example
+    ImmutableNames: true
+    Columns:
+      - Name: event_id
+        Type: UInt64
+      - Name: event_time
+        Type: DateTime64(3, 'UTC')
+      - Name: account_id
+        Type: UInt64
+    Batch:
+      MaxFiles: 250
+      MaxBytes: 536870912
+    InsertSettings:
+      MaxThreads: 4
+      MaxInsertThreads: 2
+      MaxMemoryUsage: 4294967296
+      MaxExecutionTime: 120
+      MinInsertBlockRows: 0
+      MinInsertBlockBytes: 67108864

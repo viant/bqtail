@@ -37,8 +37,6 @@ type Rule struct {
 	InvalidSchemaURL      string         `json:",omitempty"`
 	CounterURL            string         `json:",omitempty"`
 	MaxReload             *int           `json:",omitempty"`
-
-	ClickHouse *clickhouse.Destination `json:",omitempty"`
 }
 
 // Name returns rule name derived from name
@@ -130,21 +128,6 @@ func (r Rule) Validate() error {
 	if r.UsesWorkflow() {
 		return r.validateWorkflow()
 	}
-	if r.ClickHouse != nil {
-		if r.Dest != nil || !r.Async || r.Batch == nil || r.When.Prefix == "" || r.When.Suffix != ".parquet" ||
-			r.Batch.MultiPath || r.Batch.RollOver || r.Batch.UsePatternHash || r.Batch.Group != nil || len(r.Batch.GroupByParameters) != 0 ||
-			r.OnLoad != nil || len(r.OnSuccess) != 0 || len(r.OnFailure) != 0 {
-			return fmt.Errorf("ClickHouse requires an async single-path Parquet batch rule with no BigQuery destination or actions")
-		}
-		if r.Batch.Window != nil {
-			window := *r.Batch.Window
-			window.Init()
-			if err := window.Validate(); err != nil {
-				return err
-			}
-		}
-		return r.ClickHouse.Validate()
-	}
 	if r.Dest == nil {
 		return fmt.Errorf("dest was empty")
 	}
@@ -159,9 +142,6 @@ func (r *Rule) Init(ctx context.Context, fs afs.Service) error {
 		}
 		return r.Actions().Init(ctx, fs)
 	}
-	if r.ClickHouse != nil {
-		return nil
-	}
 	actions := r.Actions()
 	if r.Dest.Pattern != "" && r.When.Filter == "" {
 		r.When.Filter = r.Dest.Pattern
@@ -175,7 +155,7 @@ func (r *Rule) ClickHouseDestination() *clickhouse.Destination {
 	if r.Dest != nil && r.Dest.ClickHouse != nil {
 		return r.Dest.ClickHouse
 	}
-	return r.ClickHouse
+	return nil
 }
 
 func (r *Rule) HasBigQuery() bool {
@@ -213,9 +193,6 @@ func (r *Rule) UsesWorkflow() bool {
 func (r *Rule) validateWorkflow() error {
 	if !r.Async {
 		return fmt.Errorf("ClickHouse workflows require Async: true")
-	}
-	if r.ClickHouse != nil {
-		return fmt.Errorf("root and nested/action ClickHouse definitions cannot be combined")
 	}
 	if r.OnLoad != nil {
 		return fmt.Errorf("OnLoad is not supported by ClickHouse workflows")
