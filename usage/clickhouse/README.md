@@ -4,12 +4,22 @@ Deploy the existing `BqTail` and scheduled `BqDispatch` Cloud Functions. A sourc
 
 ## Configuration
 
-1. Add [rule.yaml](rule.yaml) to the existing BqTail `RulesURL`. Deploy a GCS finalize trigger for the source bucket and the existing operational trigger bucket. Scope the rule to one immutable feed and ensure that no other enabled rule matches it. Each batch window discovers files in one directory. Use literal directory segments and unique filenames. Enforce immutability and retain objects through verification and reconciliation.
-2. Apply [table.sql](table.sql) for a local target, or configure the Distributed target below. Use a stable HTTPS endpoint so verification can see acknowledged inserts. Give the ClickHouse identity INSERT and audit-column read privileges. Set `ClickHouse.GCSCollection` to a named collection with scoped source access, or leave it empty to use the server's existing authentication for the source URL. Without matching server credentials, only publicly readable objects can be loaded in that mode. Provide `BQTAIL_CH_USER` and `BQTAIL_CH_PASSWORD` to BqTail using its secret-backed runtime configuration.
+Choose one example for each feed. [rule-distributed.yaml](rule-distributed.yaml) contains the distributed-read settings used in the shorter-window benchmark. [rule.yaml](rule.yaml) retains the conservative local `MergeTree` example. Replace the example feed, bucket, endpoint, cluster, target and column schema before installing a rule; the benchmark's temporary infrastructure has been removed.
+
+1. Add the chosen rule to the existing BqTail `RulesURL`. Deploy a GCS finalize trigger for the source bucket and the existing operational trigger bucket. Scope the rule to one immutable feed and ensure that no other enabled rule matches it. Each batch window discovers files in one directory. Use literal directory segments and unique filenames. Enforce immutability and retain objects through verification and reconciliation.
+2. Precreate the Distributed wrapper and matching backing tables for `rule-distributed.yaml`, as described below. [table.sql](table.sql) matches the local target in `rule.yaml`. Use a stable HTTPS endpoint so verification can see acknowledged inserts. Give the ClickHouse identity INSERT and audit-column read privileges. Set `ClickHouse.GCSCollection` to a named collection with scoped source access, or leave it empty to use the server's existing authentication for the source URL. Without matching server credentials, only publicly readable objects can be loaded in that mode. Provide `BQTAIL_CH_USER` and `BQTAIL_CH_PASSWORD` to BqTail using its secret-backed runtime configuration.
 3. Use the existing GCS `AsyncTaskURL`, trigger bucket and `BatchPrefix`. Restrict writes to these operational locations to the BQTail service identities. Enable retries for the Cloud Function and alert on repeated invocation errors and old batch windows. Set `FUNCTION_TIMEOUT_SEC` for BqTail below the deployed invocation timeout. Allow time for file discovery, up to 20 seconds of engine and source-view preflight, and at least `MaxExecutionTime + 45` seconds after preflight for submission and durable acknowledgment.
 4. Keep the previous YAML paths stable through the rollout. For a change to routing, drain the old window at a controlled boundary or use a disjoint source prefix. Each window pins its matcher and ClickHouse target settings.
 
 `Batch.Window.DurationInSec` sets the BQTail batching window. `ClickHouse.Batch` caps the files and compressed source bytes per INSERT. A large window can contain multiple INSERTs. BqTail also caps the exact filename selector. An unsupported name or individually oversized object stops the window with an error. A redelivery skips acknowledged chunks, so an invocation can resume the remainder after running out of time before submission.
+
+### Tested distributed-read profile
+
+The distributed example uses a 10-second window, `distributed_read`, a matching Distributed target, up to 1,000 files or 1 GiB compressed per INSERT, 16 read threads, eight insert threads, a 32 GiB per-query memory limit and 512 MiB insert blocks. It uses direct `s3Cluster` reads with server-configured source credentials. Provision those credentials and the required remote-reader privileges on every reader node before activation, as described under ingestion modes.
+
+Two five-minute runs each offered 19,200 GCS files (9.862 GiB compressed) at about 64 files/s. With this profile, the 10-second arm measured median file-to-written latency of 24.6 seconds, p95 of 76.2 seconds, and 31.6 MiB/s including the final drain. The 30-second arm used the same insert settings and measured 44.9 seconds, 103.6 seconds and 27.3 MiB/s, respectively. Each arm retained exactly 629,145,600 rows after replaying all batch windows and 128 sampled original source notifications. Exact per-file sequence checks, sharding and single-INSERT checks passed.
+
+These were paced tests with synthetic Parquet data in real private GCS, with an offered rate around 33.7 MiB/s. They do not establish maximum throughput for another schema or cluster. Dispatch waiting dominated the latency tail. The existing one-minute scheduler had approximately 55-second invocations and occasional gaps near two minutes between starts, so a 10-second collection window does not promise 10-second ingestion latency. The memory limit applies per query; concurrent queries share cluster resources. Tune concurrency and merge headroom for the target cluster. Selecting this example does not change the code default of `coordinator_read` when `IngestionMode` is omitted.
 
 ## Distributed targets
 
@@ -27,11 +37,11 @@ Under `AsyncTaskURL/clickhouse-state/<window>/`, `manifest.json` records the pin
 | `.written` | ClickHouse acknowledged the INSERT and BqTail checkpointed it. |
 | `.verified` | The later verification invocation confirmed exact source-path coverage. |
 
-An INSERT can have reached ClickHouse even when only `.submitted` exists. Inspect ClickHouse query logs using the ID in the marker and confirm the original query is terminal before repair. Compare the manifest against the target using the same ID.
+An INSERT can have reached ClickHouse even when only `.submitted` exists. Inspect ClickHouse query logs using the ID in the marker and confirm the original query is terminal before repair. Compare the manifest against the configured `ClickHouse.Target` using the same ID. For the distributed example, query `ingest.events` so the check covers all shards. For the local example, use `ingest.events_local`.
 
 ```sql
 SELECT _source_path, count()
-FROM ingest.events_local
+FROM ingest.events
 WHERE _ingest_batch_id = 'bqtail-<id from marker>'
 GROUP BY _source_path
 ORDER BY _source_path;
@@ -72,4 +82,4 @@ Both cluster modes require a Distributed target whose cluster matches `Cluster`.
 
 For `distributed_read` with `GCSReadView`, supply a parameterized view that accepts `prefix`, `selector`, and `cluster`, uses `s3Cluster()`, and returns the configured columns plus `source_file`. The view owner must restrict source prefixes, filenames and permitted clusters. Deploy matching credentials to its reader nodes. Existing coordinator-read views keep the original two-parameter interface. The view must call `s3Cluster` with either the literal configured cluster or `{cluster:String}` as its first argument. Preflight checks that the execution plan uses only cluster reads. `shard_local` requires a direct source or named collection and rejects `GCSReadView`, because wrapping the source in a view prevents ClickHouse’s local-write optimization.
 
-Cluster readers also need external-source privileges under the identity used for secondary queries. A source view's definer rights on the coordinator can be insufficient on remote readers. Verify a real multi-node read as the loader identity before activation. On clusters with legacy source grants, READ can expand to the legacy S3 privilege, which includes WRITE. Review the server's source-grant configuration and effective permissions before granting it.
+Cluster readers also need external-source privileges under the identity used for secondary queries. A source view's definer rights on the coordinator can be insufficient on remote readers. The pilot cluster's secondary reads also required `CREATE TEMPORARY TABLE`; check the loader's effective privileges for the target cluster and version. Verify a real multi-node read as the loader identity before activation. On clusters with legacy source grants, READ can expand to the legacy S3 privilege, which includes WRITE. Review the server's source-grant configuration and effective permissions before granting it.

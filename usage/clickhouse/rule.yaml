@@ -1,3 +1,4 @@
+# Local-table example. Tested distributed-read settings are in rule-distributed.yaml.
 Async: true
 When:
   Prefix: /feeds/events/
