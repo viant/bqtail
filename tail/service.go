@@ -487,7 +487,7 @@ func (s *service) runPostLoadActions(ctx context.Context, request *contract.Requ
 		}
 		toRun := action.ToRun(bqJobError, (*base.Job)(bqJob))
 		_, err := task.RunAll(ctx, s.Registry, toRun)
-		if definitiveSubmissionError(err) {
+		if bq.IsDefinitiveSubmissionError(err) {
 			// A refused child has no job callback to deliver its parent's failure continuation.
 			_, err = task.RunAll(ctx, s.Registry, action.ToRun(err, (*base.Job)(bqJob)))
 		}
@@ -617,9 +617,6 @@ func (s *service) runInBatch(ctx context.Context, rule *config.Rule, window *bat
 		return nil, err
 	}
 	_ = s.logBatchInfo(ctx, window)
-	if rule.UsesWorkflow() {
-		return nil, s.startWorkflow(ctx, rule, window.Process, window)
-	}
 	group, err := s.loadGroup(ctx, rule, window)
 	if err != nil {
 		return nil, err

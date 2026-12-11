@@ -26,7 +26,6 @@ import (
 	"github.com/viant/bqtail/tail/config"
 	"github.com/viant/bqtail/task"
 	"github.com/viant/toolbox"
-	"google.golang.org/api/googleapi"
 )
 
 var errWorkflowValidation = errors.New("invalid workflow operation")
@@ -450,7 +449,7 @@ func (s *service) startWorkflowBigQuery(ctx context.Context, f *clickHouseWorkfl
 	}
 	job, err := s.bq.Load(ctx, prepared.Request, prepared.Action)
 	if err != nil {
-		if definitiveSubmissionError(err) {
+		if bq.IsDefinitiveSubmissionError(err) {
 			return s.workflowMark(ctx, f, "bq.failure", err.Error())
 		}
 		if jobError := base.JobError(job); jobError != nil {
@@ -682,7 +681,7 @@ func (s *service) runWorkflowNode(ctx context.Context, f *clickHouseWorkflow, in
 		}
 		a.Actions = &task.Actions{OnSuccess: []*task.Action{s.completionAction(f, key, false)}, OnFailure: []*task.Action{s.completionAction(f, key, true)}}
 		if _, err = task.Run(ctx, s.Registry, a); err != nil {
-			if definitiveSubmissionError(err) {
+			if bq.IsDefinitiveSubmissionError(err) {
 				return false, false, workflowValidation(err)
 			}
 			return false, false, err
@@ -779,22 +778,4 @@ func (s *service) inheritWorkflowFailure(actions *task.Actions, f *clickHouseWor
 			s.inheritWorkflowFailure(a.Actions, f)
 		}
 	}
-}
-
-// jobs.insert rejects these requests before creating a job. Other errors retain
-// the original deterministic job ID for retry, including transport uncertainty.
-func definitiveSubmissionError(err error) bool {
-	var submission *bq.SubmissionError
-	if !errors.As(err, &submission) {
-		return false
-	}
-	var api *googleapi.Error
-	if !errors.As(submission.Err, &api) {
-		return false
-	}
-	switch api.Code {
-	case 400, 401, 403, 404, 422:
-		return true
-	}
-	return false
 }
