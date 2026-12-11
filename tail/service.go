@@ -477,11 +477,20 @@ func (s *service) runPostLoadActions(ctx context.Context, request *contract.Requ
 	}
 	bqJobError := base.JobError(bqJob)
 	if action.Meta.WorkflowURL != "" {
-		if action.Actions == nil {
-			return fmt.Errorf("workflow BigQuery callback has no continuations")
+		for _, failure := range action.OnFailure {
+			if failure != nil && failure.Action == shared.ActionWorkflowComplete && failure.RequestStringValue("StateURL") == action.Meta.WorkflowURL {
+				done, err := s.workflowExists(ctx, url.Join(action.Meta.WorkflowURL, failure.RequestStringValue("Key")))
+				if err != nil || done {
+					return err
+				}
+			}
 		}
 		toRun := action.ToRun(bqJobError, (*base.Job)(bqJob))
 		_, err := task.RunAll(ctx, s.Registry, toRun)
+		if definitiveSubmissionError(err) {
+			// A refused child has no job callback to deliver its parent's failure continuation.
+			_, err = task.RunAll(ctx, s.Registry, action.ToRun(err, (*base.Job)(bqJob)))
+		}
 		return err
 	}
 

@@ -92,6 +92,16 @@ func (s *service) post(ctx context.Context, job *bigquery.Job, action *task.Acti
 	if job.JobReference, err = s.setJobID(action); err != nil {
 		return nil, err
 	}
+	if action.Meta.WorkflowURL != "" && action.Actions == nil {
+		return nil, fmt.Errorf("workflow BigQuery job has no callback actions")
+	}
+	var rejectionURL string
+	if action.Meta.WorkflowURL != "" && !action.Meta.IsSyncMode() && !action.IsEmpty() {
+		rejectionURL = url.Join(action.Meta.WorkflowURL, "rejected-jobs", action.Meta.JobFilename()+".json")
+		if err := s.replayRejection(ctx, rejectionURL, action); err != nil {
+			return nil, err
+		}
+	}
 	err = s.schedulePostTask(ctx, job, action)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to schedule bqJob %v", job.JobReference.JobId)
@@ -123,7 +133,15 @@ func (s *service) post(ctx context.Context, job *bigquery.Job, action *task.Acti
 		detail, _ := json.Marshal(job)
 		err = errors.Wrapf(err, "failed to submit: %T %s", call, detail)
 		if callJob == nil {
-			return nil, &SubmissionError{Err: err}
+			if action.Meta.WorkflowURL != "" {
+				if rejectionURL != "" {
+					if cleanupErr := s.recordRejection(ctx, rejectionURL, action, err); cleanupErr != nil {
+						return nil, cleanupErr
+					}
+				}
+				return nil, &SubmissionError{Err: err}
+			}
+			return nil, err
 		}
 	}
 
