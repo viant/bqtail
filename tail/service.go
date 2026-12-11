@@ -85,6 +85,7 @@ func (s *service) Init(ctx context.Context) error {
 	http.InitRegistry(s.Registry, http.New())
 	sbatch.InitRegistry(s.Registry, sbatch.New(s.fs, s.Registry))
 	storage.InitRegistry(s.Registry, storage.New(s.fs))
+	s.initWorkflows()
 	return err
 }
 
@@ -121,11 +122,37 @@ func (s *service) tail(ctx context.Context, request *contract.Request, response 
 	if rule == nil {
 		return nil
 	}
-	source, err := s.fs.Object(ctx, request.SourceURL, option.NewObjectKind(true))
+	if rule.UsesWorkflow() && !rule.Async {
+		return fmt.Errorf("ClickHouse workflow cannot run under a synchronous global override")
+	}
+	if (rule.ClickHouse != nil || rule.UsesWorkflow()) && url.Scheme(s.config.AsyncTaskURL, "") != gs.Scheme {
+		return fmt.Errorf("ClickHouse requires a GCS AsyncTaskURL")
+	}
+	generation := option.NewGeneration(true, 0)
+	objectOptions := []astorage.Option{option.NewObjectKind(true)}
+	if rule.UsesWorkflow() {
+		objectOptions = append(objectOptions, generation)
+	}
+	source, err := s.fs.Object(ctx, request.SourceURL, objectOptions...)
 	if err != nil {
+		if rule.ClickHouse != nil || rule.UsesWorkflow() {
+			exists, checkErr := s.fs.Exists(ctx, request.SourceURL, option.NewObjectKind(true))
+			if checkErr != nil || exists {
+				return err
+			}
+		}
 		response.NotFoundError = err.Error()
 		response.Status = shared.StatusNotFound
 		return nil
+	}
+	if rule.UsesWorkflow() {
+		owner, e := s.workflowSourceOwner(ctx, rule, request.SourceURL, generation.Generation)
+		if e != nil {
+			return e
+		}
+		if owner != "" {
+			return nil
+		}
 	}
 	process, err := s.newProcess(ctx, source, rule, request, response)
 	if err != nil {
@@ -169,6 +196,10 @@ func (s *service) OnDone(ctx context.Context, request *contract.Request, respons
 func (s *service) handlerProcessError(ctx context.Context, request *contract.Request, response *contract.Response) {
 	info := response.Process
 	if info == nil {
+		return
+	}
+	if info.WorkflowURL != "" {
+		response.Retriable = true
 		return
 	}
 	err := errors.New(response.Error)
@@ -251,7 +282,19 @@ func (s *service) canRetryEvent(ctx context.Context, errorCounterURL string, res
 }
 
 func (s *service) newProcess(ctx context.Context, source astorage.Object, rule *config.Rule, request *contract.Request, response *contract.Response) (*stage.Process, error) {
-	result := stage.NewProcess(request.EventID, stage.NewSource(source.URL(), source.ModTime()), rule.Info.URL, rule.Async)
+	sourceTime := source.ModTime()
+	if rule.UsesWorkflow() {
+		var err error
+		sourceTime, err = base.ObjectCreatedTime(source)
+		if err != nil {
+			return nil, err
+		}
+	}
+	result := stage.NewProcess(request.EventID, stage.NewSource(source.URL(), sourceTime), rule.Info.URL, rule.Async)
+	if !rule.HasBigQuery() && rule.ClickHouseDestination() != nil {
+		result.DestTable = rule.ClickHouseDestination().Target
+		return result, nil
+	}
 	params, err := rule.Dest.Params(result.Source.URL)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to expand destination parameters")
@@ -319,12 +362,20 @@ func (s *service) runLoadProcess(ctx context.Context, request *contract.Request,
 		response.NotFoundError = err.Error()
 		return nil
 	}
+	if processJob.WorkflowURL != "" {
+		response.Retriable = true
+		return fmt.Errorf("resume the frozen ClickHouse workflow instead of replaying its BigQuery load")
+	}
 	processJob.EventID = request.EventID
 	if processJob.RuleURL == "" {
 		return errors.Errorf("rule URL was empty: %+v", processJob)
 	}
 	if processJob.Rule = s.config.Rule(ctx, processJob.RuleURL); processJob.Rule == nil {
 		return errors.Errorf("failed to lookup rule: '%v'", processJob.RuleURL)
+	}
+	if processJob.Rule.ClickHouse != nil || processJob.Rule.UsesWorkflow() {
+		response.Retriable = true
+		return fmt.Errorf("BigQuery load process requires its original rule: %s", processJob.RuleURL)
 	}
 	if shared.IsInfoLoggingLevel() {
 		shared.LogF("\nreplaying load process %v ...\n", process.EventID)
@@ -337,6 +388,9 @@ func (s *service) runLoadProcess(ctx context.Context, request *contract.Request,
 }
 
 func (s *service) tailIndividually(ctx context.Context, process *stage.Process, rule *config.Rule, response *contract.Response) (*load.Job, error) {
+	if rule.UsesWorkflow() {
+		return nil, s.startWorkflow(ctx, rule, process, nil)
+	}
 	job, err := load.NewJob(rule, process, nil, nil)
 	if err != nil {
 		return nil, err
@@ -383,15 +437,22 @@ func (s *service) tailInBatch(ctx context.Context, process *stage.Process, rule 
 }
 
 func (s *service) runPostLoadActions(ctx context.Context, request *contract.Request, response *contract.Response) error {
+
+	response.Retriable = true
 	action, err := task.NewActionFromURL(ctx, s.fs, request.SourceURL)
 	if err != nil {
-		object, _ := s.fs.Object(ctx, request.SourceURL, option.NewObjectKind(true))
-		if object == nil {
+		_, checkErr := s.fs.Object(ctx, request.SourceURL, option.NewObjectKind(true))
+		if base.IsNotFoundError(checkErr) {
 			response.NotFoundError = err.Error()
+			response.Retriable = false
 			return nil
 		}
 		return err
 	}
+	if action.Meta == nil || action.Actions == nil || action.Job == nil || action.Job.JobReference == nil {
+		return fmt.Errorf("invalid BigQuery callback; retain its trigger for recovery")
+	}
+	response.Retriable = false
 	response.Process = &action.Meta.Process
 	action.Meta.Region = action.Job.JobReference.Location
 	action.Meta.ProjectID = action.Job.JobReference.ProjectId
@@ -415,6 +476,24 @@ func (s *service) runPostLoadActions(ctx context.Context, request *contract.Requ
 		response.UploadError = fmt.Sprintf("failed to log aJob info: %v", err.Error())
 	}
 	bqJobError := base.JobError(bqJob)
+	if action.Meta.WorkflowURL != "" {
+		for _, failure := range action.OnFailure {
+			if failure != nil && failure.Action == shared.ActionWorkflowComplete && failure.RequestStringValue("StateURL") == action.Meta.WorkflowURL {
+				done, err := s.workflowExists(ctx, url.Join(action.Meta.WorkflowURL, failure.RequestStringValue("Key")))
+				if err != nil || done {
+					return err
+				}
+			}
+		}
+		toRun := action.ToRun(bqJobError, (*base.Job)(bqJob))
+		_, err := task.RunAll(ctx, s.Registry, toRun)
+		if bq.IsDefinitiveSubmissionError(err) {
+			// A refused child has no job callback to deliver its parent's failure continuation.
+			_, err = task.RunAll(ctx, s.Registry, action.ToRun(err, (*base.Job)(bqJob)))
+		}
+		return err
+	}
+
 	if bqJobError != nil && bqJob.Configuration != nil && bqJob.Configuration.Load != nil {
 		if shared.IsDebugLoggingLevel() {
 			shared.LogF("load error - reloading ...\n")
@@ -460,6 +539,14 @@ func (s *service) runPostLoadActions(ctx context.Context, request *contract.Requ
 }
 
 func (s *service) runBatch(ctx context.Context, request *contract.Request, response *contract.Response) error {
+	if isClickHouseTrigger(request.SourceURL) {
+		response.Retriable = true
+		if err := s.runClickHouseBatch(ctx, request.SourceURL); err != nil {
+			return err
+		}
+		response.Retriable = false
+		return nil
+	}
 	window, err := batch.GetWindow(ctx, request.SourceURL, s.fs)
 	if err != nil {
 		object, _ := s.fs.Object(ctx, request.SourceURL, option.NewObjectKind(true))
@@ -486,6 +573,10 @@ func (s *service) runBatch(ctx context.Context, request *contract.Request, respo
 	if rule == nil {
 		response.Retriable = true
 		return fmt.Errorf("batch rule was not found for %v", window.RuleURL)
+	}
+	if rule.ClickHouse != nil || rule.UsesWorkflow() {
+		response.Retriable = true
+		return fmt.Errorf("BigQuery batch requires its original rule: %s", window.RuleURL)
 	}
 	if rule.Batch == nil {
 		response.Retriable = true

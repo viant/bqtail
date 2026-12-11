@@ -2,7 +2,14 @@ package shared
 
 import "time"
 
-//Process status
+// ClickHouseWindowPrefix distinguishes ClickHouse windows in the existing dispatcher.
+const ActionClickHouseQuery = "clickhouse.query"
+const ActionClickHouseLoad = "clickhouse.load"
+const ActionWorkflowComplete = "_clickhouse.complete"
+
+const ClickHouseWindowPrefix = "clickhouse@"
+
+// Process status
 const (
 	//StatusOK response status
 	StatusOK = "ok"
@@ -21,7 +28,7 @@ const (
 	StatusPending = "pending"
 )
 
-//Process Extension
+// Process Extension
 const (
 	//JSONExt job extension
 	JSONExt = ".json"
@@ -40,7 +47,7 @@ const (
 	CounterExt = ".cnt"
 )
 
-//Process action
+// Process action
 const (
 	//ActionLoad load action
 	ActionLoad = "load"
@@ -75,18 +82,20 @@ const (
 	ActionPush = "push"
 )
 
-//Actionable  action with action meta
+// Actionable  action with action meta
 var Actionable = map[string]bool{
-	ActionLoad:   true,
-	ActionReload: true,
-	ActionCopy:   true,
-	ActionQuery:  true,
-	ActionExport: true,
-	ActionInsert: true,
-	ActionDrop:   true,
-	ActionCall:   true,
-	ActionPush:   true,
-	ActionGroup:  true,
+	ActionClickHouseQuery: true,
+	ActionClickHouseLoad:  true,
+	ActionLoad:            true,
+	ActionReload:          true,
+	ActionCopy:            true,
+	ActionQuery:           true,
+	ActionExport:          true,
+	ActionInsert:          true,
+	ActionDrop:            true,
+	ActionCall:            true,
+	ActionPush:            true,
+	ActionGroup:           true,
 }
 
 const (
@@ -118,7 +127,6 @@ const (
 	//HourKey hour key
 	HourKey = "Hour"
 
-
 	//GroupID group key
 	GroupID = "GroupID"
 
@@ -148,7 +156,7 @@ const (
 	DollarSign = "DollarSign"
 )
 
-//BigQuery job status
+// BigQuery job status
 const (
 	//DoneState done status
 	DoneState = "DONE"
@@ -158,7 +166,7 @@ const (
 	PendingState = "PENDING"
 )
 
-//Setting prefix/suffix
+// Setting prefix/suffix
 const (
 	//ErrorExt error ext
 	ErrorExt = ".err"
@@ -199,10 +207,10 @@ const (
 	BalancerStrategyFallback = "fallback"
 )
 
-//PerformanceFile defines job performance file
+// PerformanceFile defines job performance file
 const PerformanceFile = "performance.json"
 
-//DateLayout represents a date layout
+// DateLayout represents a date layout
 const DateLayout = "2006-01-02_15"
 
 const (
@@ -218,7 +226,7 @@ const (
 	UserAgent = "Viant/BqTail"
 )
 
-//Waits and retries
+// Waits and retries
 const (
 	//MaxRetries defines max retries
 	MaxRetries = 4
@@ -228,10 +236,10 @@ const (
 	MaxTriggerDelayMs = 120000
 )
 
-//MaxReload default max load attempts (excluding corrupted files)
+// MaxReload default max load attempts (excluding corrupted files)
 var MaxReload = 15
 
-//StalledDuration default stalled duration
+// StalledDuration default stalled duration
 var StalledDuration = 90 * time.Minute
 
 const (
@@ -252,14 +260,14 @@ const (
 	WriteDispositionAppend = "WRITE_APPEND"
 )
 
-//ClientSecretURL client secret
+// ClientSecretURL client secret
 const ClientSecretURL = "mem://github.com/viant/bqtail/auth/key.json"
 
-//CopyMethodCopy represents a copy with Copy job
+// CopyMethodCopy represents a copy with Copy job
 var CopyMethodCopy = "COPY"
 
-//CopyMethodQuery represents a copy with Query job and dest table
+// CopyMethodQuery represents a copy with Query job and dest table
 var CopyMethodQuery = "QUERY"
 
-//CopyMethodDML represents a copy with Query job and INSERT INTO AS SELECT DML
+// CopyMethodDML represents a copy with Query job and INSERT INTO AS SELECT DML
 var CopyMethodDML = "DML"

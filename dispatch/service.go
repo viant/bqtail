@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/viant/afs"
 	"github.com/viant/afs/file"
 	"github.com/viant/afs/option"
 	astorage "github.com/viant/afs/storage"
 	"github.com/viant/afs/url"
+	"github.com/viant/bqtail/base"
 	"github.com/viant/bqtail/dispatch/contract"
 	"github.com/viant/bqtail/dispatch/project"
 	"github.com/viant/bqtail/service/batch"
@@ -32,6 +34,8 @@ import (
 
 var thinkTime = 1500 * time.Millisecond
 var maxBqJobListLoopback = 6 * time.Hour
+var dispatchCycleSlot = make(chan struct{}, 1)
+var errDispatchBudget = errors.New("dispatch budget exhausted")
 
 // Service represents event service
 type Service interface {
@@ -102,60 +106,107 @@ func (s *service) Dispatch(ctx context.Context) *contract.Response {
 func (s *service) dispatch(ctx context.Context, response *contract.Response) error {
 	timeInSec := toolbox.AsInt(os.Getenv("FUNCTION_TIMEOUT_SEC"))
 	if timeInSec > 0 {
-		remainingDuration := (time.Duration(timeInSec) * time.Second) - thinkTime
-		timeoutDuration := s.config.TimeToLive()
-		if timeoutDuration < remainingDuration && remainingDuration > 0 {
-			timeoutDuration = remainingDuration
-		}
+		budget := time.Duration(timeInSec) * time.Second
+		timeoutDuration := min(s.config.TimeToLive(), budget-min(thinkTime, budget/2))
 		fmt.Printf("running with timeout %s\n", timeoutDuration)
 		var cancelFunc context.CancelFunc
-		ctx, cancelFunc = context.WithTimeout(ctx, timeoutDuration)
+		ctx, cancelFunc = context.WithTimeoutCause(ctx, timeoutDuration, errDispatchBudget)
 		defer cancelFunc()
 	} else {
 		fmt.Println("running in continuous mode")
 	}
 
-	for {
-		response.ResetCycleState()
-		waitGroup := &sync.WaitGroup{}
-		registry, err := s.listProjectEvents(ctx)
-		if err != nil {
-			return err
+	for ctx.Err() == nil {
+		// A storage retry can still be unwinding on a warm instance after the previous request returned.
+		select {
+		case dispatchCycleSlot <- struct{}{}:
+		case <-ctx.Done():
+			return dispatchContextErr(ctx)
 		}
-		projectEvents := registry.Events()
-		for i := range projectEvents {
-			fmt.Printf("Processing: %v:%v %v\n", projectEvents[i].Region, projectEvents[i].ProjectID, len(projectEvents[i].Items))
+		// Storage retries may outlive the context. Keep their state separate from the HTTP response.
+		cycle := contract.NewResponse()
+		done := make(chan error, 1)
+		go func() {
+			defer func() {
+				if cause := recover(); cause != nil {
+					err := fmt.Errorf("dispatch cycle panic: %v", cause)
+					cycle.AddError(err)
+					done <- err
+				}
+				<-dispatchCycleSlot
+			}()
+			done <- s.dispatchCycle(ctx, cycle)
+		}()
+		select {
+		case <-ctx.Done():
+			cycle.Lock()
+			failure := cycle.Error
+			cycle.UnLock()
+			if failure != "" {
+				return errors.New(failure)
+			}
+			return dispatchContextErr(ctx)
+		case err := <-done:
+			if err != nil {
+				if isDispatchCancellation(ctx, err) {
+					return dispatchContextErr(ctx)
+				}
+				return err
+			}
 		}
-		if isProcessingError(err) {
-			fmt.Printf("Processing error: %v\n", err)
-			return err
+		cycle.Started = response.Started
+		cycle.Cycles = response.Cycles + 1
+		cycle.GetCount += response.GetCount
+		if cycle.BatchCount == 0 {
+			cycle.BatchCount = response.BatchCount
 		}
-		for i := range projectEvents {
-			waitGroup.Add(1)
-			go s.dispatchEvents(ctx, waitGroup, response, projectEvents[i], registry.ScheduleBatches)
+		if cycle.ListTime == "" {
+			cycle.ListTime = response.ListTime
 		}
-		response.Cycles++
-
-		waitGroup.Add(1)
-		s.cleanupScheduled(ctx, registry.ScheduleBatches, waitGroup)
-
-		if !s.wait(ctx, waitGroup) {
-			break
+		if cycle.Error == "" && response.Error != "" {
+			cycle.Status, cycle.Error = response.Status, response.Error
 		}
-
-		if err = s.logPerformance(ctx, response); err != nil {
-			shared.LogF("%v\n", err)
-		}
+		*response = *cycle
 
 		if s.cycleHook != nil {
 			s.cycleHook(time.Now())
 		}
-		for i := range projectEvents {
-			shared.LogF("%v\n", projectEvents[i].Performance)
+		select {
+		case <-time.After(2 * thinkTime):
+		case <-ctx.Done():
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+	}
+	return dispatchContextErr(ctx)
+}
+
+func (s *service) dispatchCycle(ctx context.Context, response *contract.Response) error {
+	registry, err := s.listProjectEvents(ctx)
+	if err != nil {
+		if !isDispatchCancellation(ctx, err) {
+			response.AddError(err)
 		}
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var work sync.WaitGroup
+	for _, events := range registry.Events() {
+		fmt.Printf("Processing: %v:%v %v\n", events.Region, events.ProjectID, len(events.Items))
+		work.Add(1)
+		go s.dispatchEvents(ctx, &work, response, events, registry.ScheduleBatches)
+	}
+	work.Add(1)
+	s.cleanupScheduled(ctx, registry.ScheduleBatches, &work)
+	work.Wait()
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := s.logPerformance(ctx, response); err != nil {
+		shared.LogF("%v\n", err)
+	}
+	for _, events := range registry.Events() {
+		shared.LogF("%v\n", events.Performance)
 	}
 	return nil
 }
@@ -165,6 +216,9 @@ func (s *service) cleanupScheduled(ctx context.Context, schedules project.Schedu
 	now := time.Now()
 	count := 0
 	for k, event := range schedules.Scheduled {
+		if ctx.Err() != nil {
+			return
+		}
 		if age := now.Sub(event.ModTime()); age > 24*time.Hour {
 			batchURL := strings.Replace(k, shared.WindowExtScheduled, shared.WindowExt, 1)
 			if !schedules.HasBatch(batchURL) {
@@ -211,6 +265,10 @@ func addEvents(projectID string, events []astorage.Object, registry *project.Reg
 			continue
 		}
 		if path.Ext(event.Name()) == shared.WindowExt {
+			if strings.HasPrefix(event.Name(), shared.ClickHouseWindowPrefix) {
+				registry.Add(shared.ClickHouseWindowPrefix, event)
+				continue
+			}
 			destProject := extractBatchDestProject(event)
 			if destProject == "" {
 				destProject = projectID
@@ -248,54 +306,46 @@ func extractBatchDestProject(event astorage.Object) string {
 	return ""
 }
 
-func (s *service) wait(ctx context.Context, waitGroup *sync.WaitGroup) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	case <-func() chan bool {
-		boolChannel := make(chan bool, 1)
-		go func() {
-			waitGroup.Wait()
-			boolChannel <- true
-		}()
-		return boolChannel
-	}():
-	}
-
-	select {
-	case <-time.After(2 * thinkTime):
-	case <-ctx.Done():
-		return false
-	}
-	return true
-}
-
 func (s *service) dispatchEvents(ctx context.Context, waitGroup *sync.WaitGroup, response *contract.Response, projectEvents *project.Events, batches project.ScheduleBatches) {
 	defer waitGroup.Done()
-	group := sync.WaitGroup{}
-	group.Add(2)
-	var err error
-	go func() {
-		group.Done()
-		if e := s.dispatchBqEvents(ctx, response, projectEvents); e != nil {
-			err = e
+	if projectEvents.ProjectID == shared.ClickHouseWindowPrefix {
+		for _, item := range projectEvents.Items {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := s.processBatch(ctx, response, item, projectEvents.Performance, batches); err != nil && !isDispatchCancellation(ctx, err) {
+				response.AddError(err)
+			}
 		}
-	}()
-	go func() {
-		group.Done()
-		if e := s.dispatchBatchEvents(ctx, response, projectEvents, batches); e != nil {
-			err = e
-		}
-	}()
-	group.Wait()
-	if IsContextError(err) || IsNotFound(err) || err == nil {
-		response.Merge(projectEvents.Performance)
 		return
 	}
-	response.SetIfError(err)
+	if len(projectEvents.Items) == 0 {
+		return
+	}
+	// addEvents puts windows and BigQuery job records in separate groups.
+	var err error
+	if path.Ext(projectEvents.Items[0].Name()) == shared.WindowExt {
+		err = s.dispatchBatchEvents(ctx, response, projectEvents, batches)
+	} else {
+		err = s.dispatchBqEvents(ctx, response, projectEvents)
+	}
+	if err != nil && !isDispatchCancellation(ctx, err) && !IsNotFound(err) {
+		response.AddError(err)
+		return
+	}
+	response.Merge(projectEvents.Performance)
 }
 
 func (s *service) logPerformance(ctx context.Context, response *contract.Response) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		deadline = deadline.Add(-thinkTime)
+		if !time.Now().Before(deadline) {
+			return nil
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	URL := url.Join(s.config.JournalURL, shared.PerformanceFile)
 	JSON, err := json.Marshal(response.Performance)
 	if err != nil {
@@ -333,9 +383,12 @@ func (s *service) filterCandidate(response *contract.Response, objects []astorag
 	return result
 }
 
-func (s *service) notifyDoneProcesses(ctx context.Context, events *project.Events, response *contract.Response, jobsByID *jobs) (err error) {
+func (s *service) notifyDoneProcesses(ctx context.Context, events *project.Events, response *contract.Response, jobsByID *jobs) {
 	waitGroup := &sync.WaitGroup{}
 	for i, object := range events.Items {
+		if ctx.Err() != nil {
+			break
+		}
 		if object.IsDir() || path.Ext(object.Name()) == shared.WindowExt || path.Ext(object.Name()) == shared.WindowExtScheduled {
 			continue
 		}
@@ -354,7 +407,9 @@ func (s *service) notifyDoneProcesses(ctx context.Context, events *project.Event
 		if listJob != nil {
 			state = listJob.State
 		} else {
+			response.Lock()
 			response.GetCount++
+			response.UnLock()
 			job, err := s.bq.GetJob(ctx, events.Region, events.ProjectID, jobID)
 			if err != nil || job == nil {
 				events.NoFound++
@@ -382,16 +437,14 @@ func (s *service) notifyDoneProcesses(ctx context.Context, events *project.Event
 		waitGroup.Add(1)
 		go func(job *contract.Job) {
 			defer waitGroup.Done()
-			err = s.notify(ctx, job, events)
-			if err == nil {
+			if err := s.notify(ctx, job, events); err == nil {
 				response.Jobs.Add(job)
-			} else {
+			} else if !isDispatchCancellation(ctx, err) {
 				response.AddError(err)
 			}
 		}(job)
 	}
 	waitGroup.Wait()
-	return err
 }
 
 func (s *service) canNotify(action string, perf *contract.Performance) bool {
@@ -423,35 +476,37 @@ func (s *service) dispatchBqEvents(ctx context.Context, response *contract.Respo
 	}
 	startTime := time.Now()
 	waitGroup := &sync.WaitGroup{}
+	var firstError sync.Once
 	var err error
 	for {
 		waitGroup.Add(1)
 		go func(minCreated, maxCreated time.Time) {
 			defer waitGroup.Done()
-			if e := s.listBQJobs(ctx, perf.ProjectID, minCreated, maxCreated, jobsByID); e != nil {
-				err = e
+			if e := s.listBQJobs(ctx, perf.ProjectID, minCreated, maxCreated, jobsByID); e != nil && !isDispatchCancellation(ctx, e) {
+				firstError.Do(func() { err = e })
 			}
 		}(minCreated, maxCreated)
 		maxCreated = maxCreated.Add(-stepDuration)
 		minCreated = minCreated.Add(-stepDuration)
 		candidate := minCreated.Add(-stepDuration)
+		if candidate.Before(minListTime) || ctx.Err() != nil {
+			break
+		}
+	}
+
+	waitGroup.Wait()
+	if ctx.Err() != nil {
 		if err != nil {
-			break
+			return err
 		}
-		if candidate.Before(minListTime) {
-			break
-		}
+		return ctx.Err()
 	}
 
-	if err != nil {
-		return err
-	}
-
-	go func() {
-		waitGroup.Wait()
-		response.ListTime = fmt.Sprintf("%s", time.Now().Sub(startTime))
-	}()
-	err = s.notifyDoneProcesses(ctx, events, response, jobsByID)
+	response.Lock()
+	response.ListTime = fmt.Sprintf("%s", time.Since(startTime))
+	response.UnLock()
+	// A partial listing still permits per-job lookup for missing jobs.
+	s.notifyDoneProcesses(ctx, events, response, jobsByID)
 	return err
 }
 
@@ -484,21 +539,17 @@ func (s *service) dispatchBatchEvents(ctx context.Context, response *contract.Re
 	if len(objects) == 0 {
 		return nil
 	}
+	response.Lock()
 	response.BatchCount = len(objects)
-	wg := sync.WaitGroup{}
-	for i := range objects {
-		wg.Add(1)
+	response.UnLock()
+	for _, obj := range objects {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			break
 		}
-		func(obj astorage.Object) {
-			defer wg.Done()
-			if e := s.processBatch(ctx, response, obj, perf, scheduled); e != nil {
-				err = e
-			}
-		}(objects[i])
+		if e := s.processBatch(ctx, response, obj, perf, scheduled); err == nil && e != nil && !isDispatchCancellation(ctx, e) {
+			err = e
+		}
 	}
-	wg.Wait()
 	return err
 }
 
@@ -516,6 +567,9 @@ func (s *service) processBatch(ctx context.Context, response *contract.Response,
 	}
 	if !time.Now().After(dueTime.Add(shared.StorageListVisibilityDelayMs * time.Millisecond)) {
 		return nil
+	}
+	if strings.HasPrefix(obj.Name(), shared.ClickHouseWindowPrefix) {
+		return s.publishClickHouseWindow(ctx, obj)
 	}
 	scheduledURL := strings.Replace(batchURL, shared.WindowExt, shared.WindowExtScheduled, 1)
 	isScheduled := scheduled.HasSchedule(scheduledURL)
@@ -542,6 +596,29 @@ func (s *service) processBatch(ctx context.Context, response *contract.Response,
 		}
 	}
 	return e
+}
+
+func (s *service) publishClickHouseWindow(ctx context.Context, obj astorage.Object) error {
+	trigger := url.Join("gs://"+s.config.TriggerBucket, s.config.BatchPrefix, obj.Name())
+	generation := option.NewGeneration(true, 0)
+	current, err := s.fs.Object(ctx, trigger, option.NewObjectKind(true), generation)
+	if err != nil && !base.IsNotFoundError(err) {
+		return err
+	}
+	if err == nil {
+		if time.Since(current.ModTime()) < 30*time.Minute {
+			return nil
+		}
+		// Refresh stale delivery without overwriting a trigger that another dispatcher just published.
+		if generation.Generation <= 0 {
+			return fmt.Errorf("could not read generation of ClickHouse trigger %s", trigger)
+		}
+	}
+	err = s.fs.Upload(ctx, trigger, file.DefaultFileOsMode, strings.NewReader("."), generation)
+	if base.IsPreconditionFailed(err) {
+		return nil
+	}
+	return err
 }
 
 func (s *service) getMaxTriggerDelay() time.Duration {
