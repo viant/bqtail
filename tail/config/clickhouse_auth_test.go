@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"os"
 	"testing"
 
 	"github.com/viant/bqtail/service/clickhouse"
@@ -78,4 +79,36 @@ OnSuccess:
 		t.Fatal(err)
 	}
 	check(&restored)
+}
+
+func TestClickHouseExampleAuth(t *testing.T) {
+	for _, name := range []string{"rule.yaml", "rule-distributed.yaml", "rule-additive.yaml", "rule-bq-then-clickhouse.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile("../../usage/clickhouse/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules, err := loadRules(data, ".yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := rules[0].Dest.ClickHouse
+			if d == nil {
+				d = &clickhouse.Destination{}
+				if err := toolbox.DefaultConverter.AssignConverted(d, rules[0].OnSuccess[0].Request["ClickHouse"]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if d.Auth == nil || d.Auth.Credentials == nil {
+				t.Fatal("example missing per-destination credentials")
+			}
+			if err := d.ValidateConfig(); err != nil {
+				t.Fatal(err)
+			}
+			wantIAP := name != "rule.yaml"
+			if d.Auth.IAM != wantIAP || (d.Auth.IAPClientID != "") != wantIAP {
+				t.Fatal("unexpected authentication mode")
+			}
+		})
+	}
 }

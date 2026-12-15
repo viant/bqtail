@@ -90,6 +90,8 @@ Set the GCS retention period longer than the event redelivery horizon and any op
 
 Measure peak file arrival rate, time from window end to acknowledgement, acknowledged compressed bytes per second, active parts, merge backlog, and foreground query p95. Tune the file and byte caps alongside ClickHouse thread settings and function concurrency. Test the chosen settings on live GCS and the target cluster before rollout.
 
+The standalone YAML examples include authentication: `rule.yaml` uses direct HTTPS with encrypted ClickHouse credentials (`IAM: false`); `rule-distributed.yaml`, `rule-additive.yaml`, and `rule-bq-then-clickhouse.yaml` show IAP with encrypted ClickHouse credentials. Replace the example endpoint, OAuth client ID, and secret references before use. For a Cloud Run IAM proxy, keep `IAM: true` and omit `IAPClientID`.
+
 ### Per-destination authentication
 
 Configure authentication independently for each cluster using `Dest.ClickHouse.Auth` or `Request.ClickHouse.Auth` in a `clickhouse.load` action:

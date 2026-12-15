@@ -15,7 +15,13 @@ Dest:
   Transient:
     Dataset: temp
   ClickHouse:
-    Endpoint: https://clickhouse.example.net:8443
+    Endpoint: https://clickhouse-ingest.example.net
+    Auth:
+      IAM: true
+      IAPClientID: "123456789-example.apps.googleusercontent.com"
+      Credentials:
+        URL: gs://config-bucket/Secrets/clickhouse-ingest.json.enc
+        Key: projects/my-project/locations/us-east4/keyRings/my-ring/cryptoKeys/my-key
     Target: ingest.events
     IngestionMode: distributed_read
     ExpectedEngine: Distributed
