@@ -20,7 +20,7 @@ func NormalizeClickHouseDestination(d *clickhouse.Destination, raw interface{}) 
 	if err != nil {
 		return err
 	}
-	allowed := map[string]bool{"ingestionmode": true, "cluster": true, "endpoint": true, "target": true, "expectedengine": true, "gcscollection": true, "gcsreadview": true, "sourcebucket": true, "immutablenames": true, "columns": true, "batch": true, "insertsettings": true}
+	allowed := map[string]bool{"auth": true, "ingestionmode": true, "cluster": true, "endpoint": true, "target": true, "expectedengine": true, "gcscollection": true, "gcsreadview": true, "sourcebucket": true, "immutablenames": true, "columns": true, "batch": true, "insertsettings": true}
 	for key := range fields {
 		if !allowed[key] {
 			return fmt.Errorf("unsupported ClickHouse field %q", key)
@@ -32,6 +32,23 @@ func NormalizeClickHouseDestination(d *clickhouse.Destination, raw interface{}) 
 				return fmt.Errorf("ClickHouse %s requires a nonempty string", key)
 			}
 		}
+	}
+	if value, present := fields["auth"]; present {
+		auth, err := normalizedMap(value)
+		if err != nil {
+			return fmt.Errorf("ClickHouse Auth requires a mapping")
+		}
+		data, err := json.Marshal(auth)
+		if err != nil {
+			return fmt.Errorf("invalid ClickHouse Auth")
+		}
+		var decoded clickhouse.Auth
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&decoded); err != nil {
+			return fmt.Errorf("invalid ClickHouse Auth: %w", err)
+		}
+		d.Auth = &decoded
 	}
 	resolved := *d
 	if _, present := fields["ingestionmode"]; !present {

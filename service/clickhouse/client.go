@@ -9,6 +9,10 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sync"
+
+	"github.com/viant/afs"
+	"github.com/viant/bqtail/service/secret"
 
 	"strconv"
 	"strings"
@@ -18,15 +22,16 @@ import (
 )
 
 type Client struct {
-	http       *http.Client
-	user, pass string
+	http          *http.Client
+	user, pass    string
+	secrets       secret.Service
+	fs            afs.Service
+	credentialsMu sync.Mutex
+	credentials   map[string]cachedCredentials
 }
 
 func NewClient(user, pass string) (*Client, error) {
-	if user == "" || pass == "" {
-		return nil, fmt.Errorf("BQTAIL_CH_USER and BQTAIL_CH_PASSWORD are required")
-	}
-	return &Client{user: user, pass: pass, http: &http.Client{
+	return &Client{user: user, pass: pass, secrets: secret.New(), fs: afs.New(), credentials: make(map[string]cachedCredentials), http: &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }
@@ -165,15 +170,24 @@ func (c *Client) queryWithLimit(ctx context.Context, d Destination, id, query st
 	if err != nil {
 		return "", fmt.Errorf("invalid ClickHouse request")
 	}
-	// Pin the token audience and recipient to the same operator-configured origin.
-	if origin := os.Getenv("BQTAIL_CH_IAM_ORIGIN"); origin != "" && req.URL.Scheme == "https" && origin == "https://"+req.URL.Host {
+	user, pass, err := c.basicCredentials(ctx, d)
+	if err != nil {
+		return "", err
+	}
+	origin := "https://" + req.URL.Host
+	iam := os.Getenv("BQTAIL_CH_IAM_ORIGIN") == origin
+	if d.Auth != nil {
+		iam = d.Auth.IAM
+	}
+	// The endpoint is also the audience; tokens never follow redirects.
+	if iam && req.URL.Scheme == "https" {
 		token, err := metadata.GetWithContext(ctx, "instance/service-accounts/default/identity?audience="+url.QueryEscape(origin))
 		if err != nil {
 			return "", fmt.Errorf("could not obtain Cloud Run identity token for ClickHouse query %s", id)
 		}
 		req.Header.Set("X-Serverless-Authorization", "Bearer "+token)
 	}
-	req.SetBasicAuth(c.user, c.pass)
+	req.SetBasicAuth(user, pass)
 	req.Header.Set("Content-Type", "text/plain")
 	resp, err := c.http.Do(req)
 	if err != nil {

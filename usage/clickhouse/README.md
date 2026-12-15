@@ -90,7 +90,45 @@ Set the GCS retention period longer than the event redelivery horizon and any op
 
 Measure peak file arrival rate, time from window end to acknowledgement, acknowledged compressed bytes per second, active parts, merge backlog, and foreground query p95. Tune the file and byte caps alongside ClickHouse thread settings and function concurrency. Test the chosen settings on live GCS and the target cluster before rollout.
 
-For an IAM-protected Cloud Run proxy, set BQTAIL_CH_IAM_ORIGIN to its exact HTTPS origin (no trailing slash) and use that origin as the rule endpoint. BqTail obtains an audience-bound ID token from its runtime identity for matching requests, sends it in X-Serverless-Authorization, and passes ClickHouse Basic authentication separately. Grant the runtime identity Cloud Run Invoker on the proxy.
+### Per-destination authentication
+
+Configure authentication independently for each cluster using `Dest.ClickHouse.Auth` or `Request.ClickHouse.Auth` in a `clickhouse.load` action:
+
+```yaml
+Dest:
+  ClickHouse:
+    Endpoint: https://cluster-a-ingest.example.net
+    Auth:
+      IAM: true
+      Credentials:
+        URL: gs://config-bucket/Secrets/cluster-a.json.enc
+        Key: projects/my-project/locations/us-east4/keyRings/my-ring/cryptoKeys/my-key
+    # Keep the target, source columns, and other ingestion settings here.
+```
+
+`Credentials` uses BqTail's existing encrypted-file secret convention (`base.Secret`): KMS-encrypted JSON containing `Username` and `Password`. Use a full KMS key resource name. Give the runtime identity read access to that encrypted object and permission to decrypt its key. Resolved credentials stay in memory, are cached for five minutes per endpoint/secret reference, and are never added to the rule or workflow journal. Use distinct secret references for different clusters. Warm instances can retain previous credentials for up to five minutes after rotation.
+
+`IAM` defaults to false. When true, BqTail derives the Google ID-token audience from the endpoint's exact HTTPS origin (without a trailing slash), obtains the token using its runtime identity, and sends it in `X-Serverless-Authorization`. ClickHouse Basic authentication uses `Authorization` separately. There is no separate Audience field. Grant the runtime identity Cloud Run Invoker on the proxy. If the endpoint is a custom load-balancer hostname, configure that same origin as an accepted custom audience on the receiving Cloud Run service.
+
+A `clickhouse.load` action accepts the identical configuration:
+
+```yaml
+OnSuccess:
+  - Action: clickhouse.load
+    Request:
+      ClickHouse:
+        Endpoint: https://cluster-b-ingest.example.net
+        Auth:
+          IAM: true
+          Credentials:
+            URL: gs://config-bucket/Secrets/cluster-b.json.enc
+            Key: projects/my-project/locations/us-east4/keyRings/my-ring/cryptoKeys/my-key
+        # Include the target, source columns, and other ingestion settings.
+```
+
+`clickhouse.query` inherits its preceding ClickHouse load's endpoint and authentication along with its frozen batch relation. It cannot switch that relation to another cluster; use a separate `clickhouse.load` for that cluster.
+
+For existing rules, omitted `Auth.Credentials` retains `BQTAIL_CH_USER` / `BQTAIL_CH_PASSWORD` as a fallback. Omitted `Auth` also retains the legacy exact-origin `BQTAIL_CH_IAM_ORIGIN` opt-in. An explicit `Auth` block controls IAM itself, so `Auth: {}` disables the legacy IAM setting. New multi-cluster rules should configure credentials per destination rather than rely on these process-wide defaults.
 
 Set `Dest.ClickHouse.GCSReadView` to a parameterized view in the target database when the loader login should only be able to read a specific source. The view takes `prefix` and `selector` string parameters and returns the configured input columns plus `source_file` (the base filename). The view must read the rule's source bucket, reject selectors and prefixes outside that rule, and use a scoped reader credential. Use a definer with source access and grant the loader SELECT on the view. Choose either `GCSReadView` or `GCSCollection`.
 

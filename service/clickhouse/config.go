@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/viant/bqtail/base"
 )
 
 const maxSelectorBytes = 32768
@@ -21,7 +23,13 @@ type Column struct {
 	Type string
 }
 
+type Auth struct {
+	IAM         bool
+	Credentials *base.Secret
+}
+
 type Destination struct {
+	Auth           *Auth `json:",omitempty"`
 	IngestionMode  string
 	Cluster        string
 	Endpoint       string
@@ -70,6 +78,10 @@ func (d Destination) ValidateConfig() error {
 		endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") {
 		return fmt.Errorf("endpoint must be an HTTPS ClickHouse origin without credentials")
 	}
+	if d.Auth != nil && d.Auth.Credentials != nil && (d.Auth.Credentials.URL == "" || d.Auth.Credentials.Key == "") {
+		return fmt.Errorf("ClickHouse auth credentials require a secret URL and KMS key")
+	}
+
 	table := strings.Split(d.Target, ".")
 	if len(table) != 2 || !identifier.MatchString(table[0]) || !identifier.MatchString(table[1]) ||
 		!d.ImmutableNames || !bucketName.MatchString(d.SourceBucket) {
