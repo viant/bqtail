@@ -193,3 +193,65 @@ func TestDestinationRefreshIsolation(t *testing.T) {
 		t.Fatal("cluster B blocked by cluster A refresh")
 	}
 }
+
+func TestDestinationIAP(t *testing.T) {
+	const clientA = "123-cluster-a.apps.googleusercontent.com"
+	const clientB = "456-cluster-b.apps.googleusercontent.com"
+	metadataServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("format") != "full" {
+			t.Error("IAP requires full metadata token format")
+		}
+		audience := r.URL.Query().Get("audience")
+		if audience != clientA && audience != clientB {
+			t.Errorf("unexpected IAP audience %q", audience)
+		}
+		fmt.Fprint(w, "token-for-"+audience)
+	}))
+	defer metadataServer.Close()
+	t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(metadataServer.URL, "http://"))
+	var redirected bool
+	sink := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected = true
+		t.Error("redirect received authentication request")
+	}))
+	defer sink.Close()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "user" || pass != "password" {
+			t.Error("ClickHouse Basic auth lost")
+		}
+		if r.Header.Get("X-Serverless-Authorization") != "" {
+			t.Error("Cloud Run header sent to IAP")
+		}
+		body, _ := io.ReadAll(r.Body)
+		if r.Header.Get("Proxy-Authorization") != "Bearer token-for-"+string(body) {
+			t.Error("wrong IAP bearer token")
+		}
+		if string(body) == clientB {
+			http.Redirect(w, r, sink.URL, http.StatusTemporaryRedirect)
+			return
+		}
+		fmt.Fprint(w, "ok")
+	}))
+	defer server.Close()
+	c, _ := NewClient("user", "password")
+	c.http.Transport = server.Client().Transport
+	for _, id := range []string{clientA, clientB} {
+		d := Destination{Endpoint: server.URL, Auth: &Auth{IAM: true, IAPClientID: id}}
+		_, err := c.query(context.Background(), d, "iap-test", id, nil)
+		if id == clientA && err != nil {
+			t.Fatal(err)
+		}
+		if id == clientB && err == nil {
+			t.Fatal("redirect accepted")
+		}
+	}
+	if redirected {
+		t.Fatal("token followed redirect")
+	}
+	for _, auth := range []*Auth{{IAPClientID: clientA}, {IAM: true, IAPClientID: "https://wrong.example"}, {IAM: true, IAPClientID: "bad\r\nheader"}} {
+		if _, err := c.query(context.Background(), Destination{Endpoint: server.URL, Auth: auth}, "invalid", "SELECT 1", nil); err == nil {
+			t.Fatal("invalid IAP configuration accepted")
+		}
+	}
+}

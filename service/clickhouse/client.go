@@ -170,6 +170,9 @@ func (c *Client) queryWithLimit(ctx context.Context, d Destination, id, query st
 	if err != nil {
 		return "", fmt.Errorf("invalid ClickHouse request")
 	}
+	if err := d.Auth.validate(); err != nil {
+		return "", err
+	}
 	user, pass, err := c.basicCredentials(ctx, d)
 	if err != nil {
 		return "", err
@@ -179,13 +182,20 @@ func (c *Client) queryWithLimit(ctx context.Context, d Destination, id, query st
 	if d.Auth != nil {
 		iam = d.Auth.IAM
 	}
-	// The endpoint is also the audience; tokens never follow redirects.
+	// Tokens go only to the configured endpoint; redirects are disabled.
 	if iam && req.URL.Scheme == "https" {
-		token, err := metadata.GetWithContext(ctx, "instance/service-accounts/default/identity?audience="+url.QueryEscape(origin))
-		if err != nil {
-			return "", fmt.Errorf("could not obtain Cloud Run identity token for ClickHouse query %s", id)
+		audience, header := origin, "X-Serverless-Authorization"
+		params := make(url.Values)
+		if d.Auth != nil && d.Auth.IAPClientID != "" {
+			audience, header = d.Auth.IAPClientID, "Proxy-Authorization"
+			params.Set("format", "full")
 		}
-		req.Header.Set("X-Serverless-Authorization", "Bearer "+token)
+		params.Set("audience", audience)
+		token, err := metadata.GetWithContext(ctx, "instance/service-accounts/default/identity?"+params.Encode())
+		if err != nil {
+			return "", fmt.Errorf("could not obtain Google identity token for ClickHouse query %s", id)
+		}
+		req.Header.Set(header, "Bearer "+token)
 	}
 	req.SetBasicAuth(user, pass)
 	req.Header.Set("Content-Type", "text/plain")

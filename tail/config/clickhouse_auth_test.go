@@ -24,6 +24,7 @@ Dest:
         Type: Int64
     Auth:
       IAM: true
+      IAPClientID: 123-cluster-a.apps.googleusercontent.com
       Credentials:
         URL: gs://config/cluster-a.enc
         Key: projects/p/locations/r/keyRings/k/cryptoKeys/c
@@ -40,6 +41,7 @@ OnSuccess:
             Type: Int64
         Auth:
           IAM: true
+          IAPClientID: 456-cluster-b.apps.googleusercontent.com
           Credentials:
             URL: gs://config/cluster-b.enc
             Key: projects/p/locations/r/keyRings/k/cryptoKeys/c
@@ -55,14 +57,14 @@ OnSuccess:
 	}
 	check := func(r *Rule) {
 		t.Helper()
-		if r.Dest.ClickHouse.Auth == nil || !r.Dest.ClickHouse.Auth.IAM || r.Dest.ClickHouse.Auth.Credentials.URL != "gs://config/cluster-a.enc" {
+		if r.Dest.ClickHouse.Auth == nil || !r.Dest.ClickHouse.Auth.IAM || r.Dest.ClickHouse.Auth.IAPClientID != "123-cluster-a.apps.googleusercontent.com" || r.Dest.ClickHouse.Auth.Credentials.URL != "gs://config/cluster-a.enc" {
 			t.Fatalf("destination auth lost: %+v", r.Dest.ClickHouse.Auth)
 		}
 		var d clickhouse.Destination
 		if err := toolbox.DefaultConverter.AssignConverted(&d, r.OnSuccess[0].Request["ClickHouse"]); err != nil {
 			t.Fatal(err)
 		}
-		if d.Auth == nil || !d.Auth.IAM || d.Auth.Credentials.URL != "gs://config/cluster-b.enc" {
+		if d.Auth == nil || !d.Auth.IAM || d.Auth.IAPClientID != "456-cluster-b.apps.googleusercontent.com" || d.Auth.Credentials.URL != "gs://config/cluster-b.enc" {
 			t.Fatalf("action auth lost: %+v", d.Auth)
 		}
 	}

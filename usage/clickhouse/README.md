@@ -108,7 +108,26 @@ Dest:
 
 `Credentials` uses BqTail's existing encrypted-file secret convention (`base.Secret`): KMS-encrypted JSON containing `Username` and `Password`. Use a full KMS key resource name. Give the runtime identity read access to that encrypted object and permission to decrypt its key. Resolved credentials stay in memory, are cached for five minutes per endpoint/secret reference, and are never added to the rule or workflow journal. Use distinct secret references for different clusters. Warm instances can retain previous credentials for up to five minutes after rotation.
 
-`IAM` defaults to false. When true, BqTail derives the Google ID-token audience from the endpoint's exact HTTPS origin (without a trailing slash), obtains the token using its runtime identity, and sends it in `X-Serverless-Authorization`. ClickHouse Basic authentication uses `Authorization` separately. There is no separate Audience field. Grant the runtime identity Cloud Run Invoker on the proxy. If the endpoint is a custom load-balancer hostname, configure that same origin as an accepted custom audience on the receiving Cloud Run service.
+`IAM` defaults to false. When true and `IAPClientID` is absent, BqTail derives the Google ID-token audience from the endpoint's exact HTTPS origin (without a trailing slash), obtains the token using its runtime identity, and sends it in `X-Serverless-Authorization`. ClickHouse Basic authentication uses `Authorization` separately. There is no separate Audience field. Grant the runtime identity Cloud Run Invoker on the proxy. If the endpoint is a custom load-balancer hostname, configure that same origin as an accepted custom audience on the receiving Cloud Run service.
+
+For an IAP-protected HTTPS load balancer that forwards directly to private ClickHouse, add the accepted OAuth client ID:
+
+```yaml
+Dest:
+  ClickHouse:
+    Endpoint: https://clickhouse-ingest.example.net
+    Auth:
+      IAM: true
+      IAPClientID: "123456789-example.apps.googleusercontent.com"
+      Credentials:
+        URL: gs://config-bucket/Secrets/cluster-a.json.enc
+        Key: projects/my-project/locations/us-east4/keyRings/my-ring/cryptoKeys/my-key
+    # Include the usual target, source columns, and ingestion settings.
+```
+
+With `IAPClientID`, BqTail uses the client ID as the token audience and sends it in `Proxy-Authorization`, leaving ClickHouse Basic auth in `Authorization`. The metadata request uses `format=full` for the identity claims required by IAP. `IAPClientID` requires `IAM: true`. Without it, the existing Cloud Run header and endpoint-origin audience are unchanged. Tokens never follow redirects.
+
+Enable IAP on the load balancer backend, configure the OAuth client as accepted for programmatic access, and grant the BqTail runtime service account `roles/iap.httpsResourceAccessor` on that IAP resource. No OAuth client secret is needed in the BqTail rule. Keep the backend private and restrict paths that could bypass IAP. See [IAP programmatic authentication](https://docs.cloud.google.com/iap/docs/authentication-howto).
 
 A `clickhouse.load` action accepts the identical configuration:
 

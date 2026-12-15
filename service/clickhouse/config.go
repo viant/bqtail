@@ -25,6 +25,7 @@ type Column struct {
 
 type Auth struct {
 	IAM         bool
+	IAPClientID string `json:",omitempty"`
 	Credentials *base.Secret
 }
 
@@ -78,8 +79,8 @@ func (d Destination) ValidateConfig() error {
 		endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") {
 		return fmt.Errorf("endpoint must be an HTTPS ClickHouse origin without credentials")
 	}
-	if d.Auth != nil && d.Auth.Credentials != nil && (d.Auth.Credentials.URL == "" || d.Auth.Credentials.Key == "") {
-		return fmt.Errorf("ClickHouse auth credentials require a secret URL and KMS key")
+	if err := d.Auth.validate(); err != nil {
+		return err
 	}
 
 	table := strings.Split(d.Target, ".")
@@ -146,6 +147,21 @@ func (d Destination) ValidateSettings() error {
 		(s.MinInsertBlockRows != nil && *s.MinInsertBlockRows < 0) || s.MinInsertBlockBytes < 0 ||
 		s.InsertQuorum < 0 {
 		return fmt.Errorf("invalid insert settings")
+	}
+	return nil
+}
+
+var iapClientID = regexp.MustCompile(`^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$`)
+
+func (a *Auth) validate() error {
+	if a == nil {
+		return nil
+	}
+	if a.IAPClientID != "" && (!a.IAM || !iapClientID.MatchString(a.IAPClientID)) {
+		return fmt.Errorf("ClickHouse IAPClientID requires IAM: true and an OAuth client ID ending in .apps.googleusercontent.com")
+	}
+	if a.Credentials != nil && (a.Credentials.URL == "" || a.Credentials.Key == "") {
+		return fmt.Errorf("ClickHouse auth credentials require a secret URL and KMS key")
 	}
 	return nil
 }
