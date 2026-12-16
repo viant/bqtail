@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"github.com/pkg/errors"
 	"github.com/viant/afs"
-	"github.com/viant/afs/matcher"
 	"github.com/viant/afs/url"
-	"github.com/viant/bqtail/service/clickhouse"
 	"github.com/viant/bqtail/stage"
 	"github.com/viant/bqtail/tail/config"
 	"time"
@@ -38,9 +36,6 @@ type Window struct {
 	URIs      []string    `json:",omitempty"`
 	Resources []*Resource `json:",omitempty"`
 	Locations []string    `json:",omitempty"`
-
-	ClickHouse     *clickhouse.Destination `json:",omitempty"`
-	ClickHouseWhen *matcher.Basic          `json:",omitempty"`
 }
 
 // NewWindow create a stage batch window

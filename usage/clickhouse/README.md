@@ -8,7 +8,7 @@ Existing BigQuery rules keep their current path when no ClickHouse extension or 
 
 - [rule-additive.yaml](rule-additive.yaml): retain the existing BigQuery `Dest` fields and add `Dest.ClickHouse`. Both read original GCS inputs. Root success follows final BigQuery destination delivery and ClickHouse source verification. Its `clickhouse.query` example appends a summary before deleting the source.
 - [rule-bq-then-clickhouse.yaml](rule-bq-then-clickhouse.yaml): a normal BigQuery rule whose root success runs `clickhouse.load`. That action reads and verifies the same original GCS inputs, then its nested success deletes them. This is a sequential copy, not a copy of BigQuery-transformed rows.
-- For ClickHouse-only ingestion put only `ClickHouse` inside `Dest`; its own `Target` names the table. Keep `Dest.Table` exclusively for BigQuery. The pilot's old root `ClickHouse` spelling is accepted as an alias for new admissions; existing persisted pilot windows retain their legacy handler.
+- For ClickHouse-only ingestion put only `ClickHouse` inside `Dest`; its own `Target` names the table. Keep `Dest.Table` exclusively for BigQuery. Root-level `ClickHouse` is rejected with an error directing the rule author to `Dest.ClickHouse`. Older pilot windows are unsupported; reconcile and retire them before upgrading.
 
 `clickhouse.query` accepts an append-only `SELECT`, `Dest: database.table` and optional `Append: true`. `$TempTable` resolves to source columns filtered to that workflow's frozen ClickHouse chunk IDs, including multiple source directories. It never means the whole accumulated target. Existing `query`, `copy`, `export`, `drop` and SQL dialects remain BigQuery. A query following a `clickhouse.load` parent uses that load's ClickHouse context. Nested success/failure actions keep their dependencies; sibling actions can be submitted independently.
 
@@ -43,14 +43,14 @@ The additive destination/action implementation has local regression, transport a
 
 ## Configuration
 
-Choose one example for each feed. The two original root-level examples below are compatibility examples; prefer the nested destination/action examples above for new rules. [rule-distributed.yaml](rule-distributed.yaml) contains the distributed-read settings used in the shorter-window benchmark. [rule.yaml](rule.yaml) retains the conservative local `MergeTree` example. Replace the example feed, bucket, endpoint, cluster, target and column schema before installing a rule; the benchmark's temporary infrastructure has been removed.
+Choose one example for each feed. All destination examples use `Dest.ClickHouse`; load actions use `Request.ClickHouse`. [rule-distributed.yaml](rule-distributed.yaml) contains the distributed-read settings used in the shorter-window benchmark. [rule.yaml](rule.yaml) retains the conservative local `MergeTree` example. Replace the example feed, bucket, endpoint, cluster, target and column schema before installing a rule; the benchmark's temporary infrastructure has been removed.
 
 1. Add the chosen rule to the existing BqTail `RulesURL`. Deploy a GCS finalize trigger for the source bucket and the existing operational trigger bucket. Scope the rule to one immutable feed and ensure that no other enabled rule matches it. Each batch window discovers files in one directory. Use literal directory segments and unique filenames. Enforce immutability and retain objects through verification and reconciliation.
-2. Precreate the Distributed wrapper and matching backing tables for `rule-distributed.yaml`, as described below. [table.sql](table.sql) matches the local target in `rule.yaml`. Use a stable HTTPS endpoint so verification can see acknowledged inserts. Give the ClickHouse identity INSERT and audit-column read privileges. Set `ClickHouse.GCSCollection` to a named collection with scoped source access, or leave it empty to use the server's existing authentication for the source URL. Without matching server credentials, only publicly readable objects can be loaded in that mode. Provide `BQTAIL_CH_USER` and `BQTAIL_CH_PASSWORD` to BqTail using its secret-backed runtime configuration.
+2. Precreate the Distributed wrapper and matching backing tables for `rule-distributed.yaml`, as described below. [table.sql](table.sql) matches the local target in `rule.yaml`. Use a stable HTTPS endpoint so verification can see acknowledged inserts. Give the ClickHouse identity INSERT and audit-column read privileges. Set `Dest.ClickHouse.GCSCollection` to a named collection with scoped source access, or leave it empty to use the server's existing authentication for the source URL. Without matching server credentials, only publicly readable objects can be loaded in that mode. Provide `BQTAIL_CH_USER` and `BQTAIL_CH_PASSWORD` to BqTail using its secret-backed runtime configuration.
 3. Use the existing GCS `AsyncTaskURL`, trigger bucket and `BatchPrefix`. Restrict writes to these operational locations to the BQTail service identities. Enable retries for the Cloud Function and alert on repeated invocation errors and old batch windows. Set `FUNCTION_TIMEOUT_SEC` for BqTail below the deployed invocation timeout. Allow time for file discovery, up to 20 seconds of engine and source-view preflight, and at least `MaxExecutionTime + 45` seconds after preflight for submission and durable acknowledgment.
 4. Keep the previous YAML paths stable through the rollout. For a change to routing, drain the old window at a controlled boundary or use a disjoint source prefix. Each window pins its matcher and ClickHouse target settings.
 
-`Batch.Window.DurationInSec` sets the BQTail batching window. `ClickHouse.Batch` caps the files and compressed source bytes per INSERT. A large window can contain multiple INSERTs. BqTail also caps the exact filename selector. An unsupported name or individually oversized object stops the window with an error. A redelivery skips acknowledged chunks, so an invocation can resume the remainder after running out of time before submission.
+`Batch.Window.DurationInSec` sets the BQTail batching window. `Dest.ClickHouse.Batch` caps the files and compressed source bytes per INSERT. A large window can contain multiple INSERTs. BqTail also caps the exact filename selector. An unsupported name or individually oversized object stops the window with an error. A redelivery skips acknowledged chunks, so an invocation can resume the remainder after running out of time before submission.
 
 ### Tested distributed-read profile
 
@@ -62,7 +62,7 @@ These were paced tests with synthetic Parquet data in real private GCS, with an 
 
 ## Distributed targets
 
-Set `ClickHouse.ExpectedEngine: Distributed` and point `ClickHouse.Target` at the wrapper. Use an explicit sharding key and append-only `MergeTree` or `ReplicatedMergeTree` backing tables. The wrapper and every backing table need `_ingest_batch_id String` and `_source_path String`. Keep `skip_unavailable_shards` off in the wrapper definition and give the initiating node access to the GCS source.
+Set `Dest.ClickHouse.ExpectedEngine: Distributed` and point `Dest.ClickHouse.Target` at the wrapper. Use an explicit sharding key and append-only `MergeTree` or `ReplicatedMergeTree` backing tables. The wrapper and every backing table need `_ingest_batch_id String` and `_source_path String`. Keep `skip_unavailable_shards` off in the wrapper definition and give the initiating node access to the GCS source.
 
 With the default `coordinator_read`, BqTail uses foreground shard delivery and the target sharding key. The initiating ClickHouse node reads GCS and routes the rows. The other ingestion modes below select parallel reads and shard-local placement explicitly. Use `internal_replication=true` on shards backed by replicated tables. Foreground delivery then acknowledges one replica per shard, and the pilot's `InsertQuorum` override is limited to direct `ReplicatedMergeTree` targets. Verification reads through the wrapper across shards and may need to retry while replicas catch up. A foreground INSERT can still fail after some shards accepted rows, so reconcile any unresolved submission across the shards before repair. Choose the ingestion mode to match the placement expected by query joins.
 
@@ -76,7 +76,7 @@ Under `AsyncTaskURL/clickhouse-state/<window>/`, `manifest.json` records the pin
 | `.written` | ClickHouse acknowledged the INSERT and BqTail checkpointed it. |
 | `.verified` | The later verification invocation confirmed exact source-path coverage. |
 
-An INSERT can have reached ClickHouse even when only `.submitted` exists. Inspect ClickHouse query logs using the ID in the marker and confirm the original query is terminal before repair. Compare the manifest against the configured `ClickHouse.Target` using the same ID. For the distributed example, query `ingest.events` so the check covers all shards. For the local example, use `ingest.events_local`.
+An INSERT can have reached ClickHouse even when only `.submitted` exists. Inspect ClickHouse query logs using the ID in the marker and confirm the original query is terminal before repair. Compare the manifest against the configured `Dest.ClickHouse.Target` using the same ID. For the distributed example, query `ingest.events` so the check covers all shards. For the local example, use `ingest.events_local`.
 
 ```sql
 SELECT _source_path, count()
@@ -90,9 +90,68 @@ Set the GCS retention period longer than the event redelivery horizon and any op
 
 Measure peak file arrival rate, time from window end to acknowledgement, acknowledged compressed bytes per second, active parts, merge backlog, and foreground query p95. Tune the file and byte caps alongside ClickHouse thread settings and function concurrency. Test the chosen settings on live GCS and the target cluster before rollout.
 
-For an IAM-protected Cloud Run proxy, set BQTAIL_CH_IAM_ORIGIN to its exact HTTPS origin (no trailing slash) and use that origin as the rule endpoint. BqTail obtains an audience-bound ID token from its runtime identity for matching requests, sends it in X-Serverless-Authorization, and passes ClickHouse Basic authentication separately. Grant the runtime identity Cloud Run Invoker on the proxy.
+The standalone YAML examples include authentication: `rule.yaml` uses direct HTTPS with encrypted ClickHouse credentials (`IAM: false`); `rule-distributed.yaml`, `rule-additive.yaml`, and `rule-bq-then-clickhouse.yaml` show IAP with encrypted ClickHouse credentials. Replace the example endpoint, OAuth client ID, and secret references before use. For a Cloud Run IAM proxy, keep `IAM: true` and omit `IAPClientID`.
 
-Set `ClickHouse.GCSReadView` to a parameterized view in the target database when the loader login should only be able to read a specific source. The view takes `prefix` and `selector` string parameters and returns the configured input columns plus `source_file` (the base filename). The view must read the rule's source bucket, reject selectors and prefixes outside that rule, and use a scoped reader credential. Use a definer with source access and grant the loader SELECT on the view. Choose either `GCSReadView` or `GCSCollection`.
+### Per-destination authentication
+
+Configure authentication independently for each cluster using `Dest.ClickHouse.Auth` or `Request.ClickHouse.Auth` in a `clickhouse.load` action:
+
+```yaml
+Dest:
+  ClickHouse:
+    Endpoint: https://cluster-a-ingest.example.net
+    Auth:
+      IAM: true
+      Credentials:
+        URL: gs://config-bucket/Secrets/cluster-a.json.enc
+        Key: projects/my-project/locations/us-east4/keyRings/my-ring/cryptoKeys/my-key
+    # Keep the target, source columns, and other ingestion settings here.
+```
+
+`Credentials` uses BqTail's existing encrypted-file secret convention (`base.Secret`): KMS-encrypted JSON containing `Username` and `Password`. Use a full KMS key resource name. Give the runtime identity read access to that encrypted object and permission to decrypt its key. Resolved credentials stay in memory, are cached for five minutes per endpoint/secret reference, and are never added to the rule or workflow journal. Use distinct secret references for different clusters. Warm instances can retain previous credentials for up to five minutes after rotation.
+
+`IAM` defaults to false. When true and `IAPClientID` is absent, BqTail derives the Google ID-token audience from the endpoint's exact HTTPS origin (without a trailing slash), obtains the token using its runtime identity, and sends it in `X-Serverless-Authorization`. ClickHouse Basic authentication uses `Authorization` separately. There is no separate Audience field. Grant the runtime identity Cloud Run Invoker on the proxy. If the endpoint is a custom load-balancer hostname, configure that same origin as an accepted custom audience on the receiving Cloud Run service.
+
+For an IAP-protected HTTPS load balancer that forwards directly to private ClickHouse, add the accepted OAuth client ID:
+
+```yaml
+Dest:
+  ClickHouse:
+    Endpoint: https://clickhouse-ingest.example.net
+    Auth:
+      IAM: true
+      IAPClientID: "123456789-example.apps.googleusercontent.com"
+      Credentials:
+        URL: gs://config-bucket/Secrets/cluster-a.json.enc
+        Key: projects/my-project/locations/us-east4/keyRings/my-ring/cryptoKeys/my-key
+    # Include the usual target, source columns, and ingestion settings.
+```
+
+With `IAPClientID`, BqTail uses the client ID as the token audience and sends it in `Proxy-Authorization`, leaving ClickHouse Basic auth in `Authorization`. The metadata request uses `format=full` for the identity claims required by IAP. `IAPClientID` requires `IAM: true`. Without it, the existing Cloud Run header and endpoint-origin audience are unchanged. Tokens never follow redirects.
+
+Enable IAP on the load balancer backend, configure the OAuth client as accepted for programmatic access, and grant the BqTail runtime service account `roles/iap.httpsResourceAccessor` on that IAP resource. No OAuth client secret is needed in the BqTail rule. Keep the backend private and restrict paths that could bypass IAP. See [IAP programmatic authentication](https://docs.cloud.google.com/iap/docs/authentication-howto).
+
+A `clickhouse.load` action accepts the identical configuration:
+
+```yaml
+OnSuccess:
+  - Action: clickhouse.load
+    Request:
+      ClickHouse:
+        Endpoint: https://cluster-b-ingest.example.net
+        Auth:
+          IAM: true
+          Credentials:
+            URL: gs://config-bucket/Secrets/cluster-b.json.enc
+            Key: projects/my-project/locations/us-east4/keyRings/my-ring/cryptoKeys/my-key
+        # Include the target, source columns, and other ingestion settings.
+```
+
+`clickhouse.query` inherits its preceding ClickHouse load's endpoint and authentication along with its frozen batch relation. It cannot switch that relation to another cluster; use a separate `clickhouse.load` for that cluster.
+
+For existing rules, omitted `Auth.Credentials` retains `BQTAIL_CH_USER` / `BQTAIL_CH_PASSWORD` as a fallback. Omitted `Auth` also retains the legacy exact-origin `BQTAIL_CH_IAM_ORIGIN` opt-in. An explicit `Auth` block controls IAM itself, so `Auth: {}` disables the legacy IAM setting. New multi-cluster rules should configure credentials per destination rather than rely on these process-wide defaults.
+
+Set `Dest.ClickHouse.GCSReadView` to a parameterized view in the target database when the loader login should only be able to read a specific source. The view takes `prefix` and `selector` string parameters and returns the configured input columns plus `source_file` (the base filename). The view must read the rule's source bucket, reject selectors and prefixes outside that rule, and use a scoped reader credential. Use a definer with source access and grant the loader SELECT on the view. Choose either `GCSReadView` or `GCSCollection`.
 
 ## Ingestion modes
 
@@ -107,12 +166,13 @@ These are BqTail configuration values. Each maps to ClickHouse SQL as follows.
 ClickHouse documents the underlying [cluster source function](https://clickhouse.com/docs/sql-reference/table-functions/s3Cluster) and [parallel_distributed_insert_select setting](https://clickhouse.com/docs/operations/settings/settings#parallel_distributed_insert_select).
 
 
-Omitting `ClickHouse.IngestionMode` keeps `coordinator_read`, which reads GCS on the initiating node and routes rows with the destination table's sharding key.
+Omitting `Dest.ClickHouse.IngestionMode` keeps `coordinator_read`, which reads GCS on the initiating node and routes rows with the destination table's sharding key.
 
 ```yaml
-ClickHouse:
-  IngestionMode: distributed_read
-  Cluster: poc
+Dest:
+  ClickHouse:
+    IngestionMode: distributed_read
+    Cluster: poc
 ```
 
 `distributed_read` uses `s3Cluster()` to distribute GCS reads, gathers the results at the coordinator, and routes rows through the Distributed target's sharding key. `shard_local` uses `s3Cluster()` and mode 2 to insert on the reading shard. File assignment determines row placement in `shard_local`, so queries requiring a sharding-key placement guarantee should use `coordinator_read` or `distributed_read`. Keep GLOBAL joins where related feeds use different placement.

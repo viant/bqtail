@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -10,6 +11,24 @@ import (
 	"github.com/viant/toolbox"
 	"gopkg.in/yaml.v2"
 )
+
+var errRootClickHouse = errors.New("root ClickHouse is no longer supported; move it to Dest.ClickHouse")
+
+// Reject removed syntax in inline configuration and frozen rules as well as rule files.
+func (r *Rule) UnmarshalJSON(data []byte) error {
+	type ruleFields Rule
+	value := struct {
+		*ruleFields
+		ClickHouse json.RawMessage
+	}{ruleFields: (*ruleFields)(r)}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value.ClickHouse != nil {
+		return errRootClickHouse
+	}
+	return nil
+}
 
 func normalizedMap(value interface{}) (map[string]interface{}, error) {
 	n, err := toolbox.NormalizeKVPairs(value)
@@ -31,13 +50,8 @@ func field(m map[string]interface{}, name string) (interface{}, bool) {
 	return nil, false
 }
 func normalizeWorkflowRule(r *Rule, raw map[string]interface{}) error {
-	if v, ok := field(raw, "ClickHouse"); ok {
-		if r.ClickHouse == nil {
-			return fmt.Errorf("ClickHouse must be a nonempty object")
-		}
-		if err := NormalizeClickHouseDestination(r.ClickHouse, v); err != nil {
-			return err
-		}
+	if _, ok := field(raw, "ClickHouse"); ok {
+		return errRootClickHouse
 	}
 	if v, ok := field(raw, "Dest"); ok {
 		d, err := normalizedMap(v)
@@ -47,9 +61,6 @@ func normalizeWorkflowRule(r *Rule, raw map[string]interface{}) error {
 		if value, present := field(d, "ClickHouse"); present {
 			if r.Dest == nil || r.Dest.ClickHouse == nil {
 				return fmt.Errorf("Dest.ClickHouse must be a nonempty object")
-			}
-			if r.ClickHouse != nil {
-				return fmt.Errorf("use either legacy root ClickHouse or Dest.ClickHouse, never both")
 			}
 			if _, ok := field(d, "Mode"); ok {
 				return fmt.Errorf("Dest.Mode is not supported; configure provider blocks explicitly")
@@ -61,15 +72,6 @@ func normalizeWorkflowRule(r *Rule, raw map[string]interface{}) error {
 				return fmt.Errorf("incomplete BigQuery destination alongside ClickHouse")
 			}
 		}
-	}
-	// Decode the pilot's old spelling as an alias. Existing persisted windows keep
-	// their original handler and frozen identities; new admissions use one path.
-	if r.ClickHouse != nil {
-		if r.Dest != nil {
-			return fmt.Errorf("legacy root ClickHouse cannot be combined with Dest")
-		}
-		r.Dest = &Destination{ClickHouse: r.ClickHouse}
-		r.ClickHouse = nil
 	}
 	if err := normalizeWorkflowActionDefaults(r.OnSuccess); err != nil {
 		return err

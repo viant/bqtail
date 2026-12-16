@@ -411,7 +411,6 @@ func (s *service) startWorkflowBigQuery(ctx context.Context, f *clickHouseWorkfl
 		dest := r.Dest.Clone()
 		dest.ClickHouse = nil
 		r.Dest = dest
-		r.ClickHouse = nil
 		r.OnSuccess = []*task.Action{s.completionAction(f, "bq", false)}
 		r.OnFailure = []*task.Action{s.completionAction(f, "bq", true)}
 		p := *f.Process
