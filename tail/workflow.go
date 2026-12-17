@@ -132,6 +132,18 @@ func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Pr
 		if r.HasBigQuery() && len(input) > 10000 {
 			return fmt.Errorf("combined workflow exceeds the verified BigQuery limit of 10000 URIs")
 		}
+		if r.HasClickHouseTargetTemplate() {
+			dest, err := r.ResolveClickHouseDestination(p.Source)
+			if err != nil {
+				return err
+			}
+			if dest.Target != p.DestTable {
+				return fmt.Errorf("resolved ClickHouse target %q does not match batch target %q", dest.Target, p.DestTable)
+			}
+			frozenRule := *r
+			frozenRule.Dest = &config.Destination{ClickHouse: dest}
+			r = &frozenRule
+		}
 		sources, err := captureWorkflowSources(ctx, s.fs, input)
 		if err != nil {
 			return err

@@ -48,6 +48,8 @@ type Destination struct {
 	Override           *bool
 	AllowFieldAddition bool   `json:",omitempty"`
 	Expiry             string `json:",omitempty"`
+
+	AllowedClickHouseTargets []string `json:",omitempty"`
 }
 
 // HasTemplate
@@ -101,6 +103,8 @@ func (d Destination) Clone() *Destination {
 		Override:             d.Override,
 		AllowFieldAddition:   d.AllowFieldAddition,
 		Expiry:               d.Expiry,
+
+		AllowedClickHouseTargets: d.AllowedClickHouseTargets,
 	}
 
 	if len(d.Transform) > 0 {

@@ -100,7 +100,11 @@ func (r *Rule) IsDMLCopy() bool {
 // DestTable returns dest table
 func (r *Rule) DestTable(URL string, modTime time.Time) string {
 	if !r.HasBigQuery() && r.ClickHouseDestination() != nil {
-		return r.ClickHouseDestination().Target
+		dest, err := r.ResolveClickHouseDestination(stage.NewSource(URL, modTime))
+		if err != nil {
+			return ""
+		}
+		return dest.Target
 	}
 	if r.Dest.Table == "" {
 		return ""
@@ -119,8 +123,15 @@ func (r *Rule) HasMatch(URL string) bool {
 	}
 	location := url.Path(URL)
 	parent, name := path.Split(location)
-	match := r.When.Match(parent, file.NewInfo(name, 0, 0644, time.Now(), false))
-	return match
+	now := time.Now()
+	if !r.When.Match(parent, file.NewInfo(name, 0, 0644, now, false)) {
+		return false
+	}
+	if r.HasClickHouseTargetTemplate() {
+		_, err := r.ResolveClickHouseDestination(stage.NewSource(URL, now))
+		return err == nil
+	}
+	return true
 }
 
 // Validate checks if rule is valid
@@ -167,6 +178,12 @@ func (r *Rule) HasBigQuery() bool {
 	}
 	d := *r.Dest
 	d.ClickHouse = nil
+	if r.HasClickHouseTargetTemplate() {
+		d.Pattern = ""
+		d.Parameters = nil
+		d.AllowedClickHouseTargets = nil
+		d.compiled = nil
+	}
 	return !reflect.DeepEqual(d, Destination{})
 }
 
@@ -222,7 +239,7 @@ func (r *Rule) validateWorkflow() error {
 		if r.When.Suffix != ".parquet" {
 			return fmt.Errorf("ClickHouse source loads currently require Parquet")
 		}
-		if err := d.ValidateConfig(); err != nil {
+		if err := r.validateClickHouseTarget(); err != nil {
 			return err
 		}
 	}

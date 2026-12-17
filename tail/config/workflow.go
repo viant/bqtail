@@ -27,6 +27,9 @@ func (r *Rule) UnmarshalJSON(data []byte) error {
 	if value.ClickHouse != nil {
 		return errRootClickHouse
 	}
+	if r.HasClickHouseTargetTemplate() {
+		return r.Dest.ensurePattern()
+	}
 	return nil
 }
 
@@ -68,8 +71,18 @@ func normalizeWorkflowRule(r *Rule, raw map[string]interface{}) error {
 			if err = NormalizeClickHouseDestination(r.Dest.ClickHouse, value); err != nil {
 				return err
 			}
-			if len(d) > 1 && !r.HasBigQuery() {
-				return fmt.Errorf("incomplete BigQuery destination alongside ClickHouse")
+			if !r.HasBigQuery() {
+				for key := range d {
+					switch strings.ToLower(key) {
+					case "clickhouse":
+						continue
+					case "pattern", "parameters", "allowedclickhousetargets":
+						if r.HasClickHouseTargetTemplate() {
+							continue
+						}
+					}
+					return fmt.Errorf("incomplete BigQuery destination alongside ClickHouse: %s", key)
+				}
 			}
 		}
 	}

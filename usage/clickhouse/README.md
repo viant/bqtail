@@ -52,6 +52,26 @@ Choose one example for each feed. All destination examples use `Dest.ClickHouse`
 
 `Batch.Window.DurationInSec` sets the BQTail batching window. `Dest.ClickHouse.Batch` caps the files and compressed source bytes per INSERT. A large window can contain multiple INSERTs. BqTail also caps the exact filename selector. An unsupported name or individually oversized object stops the window with an error. A redelivery skips acknowledged chunks, so an invocation can resume the remainder after running out of time before submission.
 
+### Route Parquet files by table name
+
+ClickHouse-only rules can capture a table name from the object path with the same `Dest.Pattern` and `Dest.Parameters` used by BigQuery rules. Set `Dest.ClickHouse.Target` to a fixed database and a table parameter, and enumerate the permitted targets in `Dest.AllowedClickHouseTargets`. For example, add the following routing fields to a ClickHouse rule for `/ready/segments/`.
+
+```yaml
+Dest:
+  Pattern: '^/ready/segments/([a-z0-9_]+)/[^/]+/[^/]+\.parquet$'
+  Parameters:
+    - Name: tableName
+      Expression: '$1'
+  AllowedClickHouseTargets:
+    - ingest.segments_a
+    - ingest.segments_b
+  ClickHouse:
+    Target: 'ingest.${tableName}'
+    # Supply the endpoint, source bucket, columns, and settings for these tables.
+```
+
+All targets in one rule use its declared Parquet schema. BQTail assigns files to windows by their resolved table and pins the table for retries. A YAML file can contain one rule or a list of rules. Keep the file URL and list order stable while old windows can be replayed.
+
 ### Tested distributed-read profile
 
 The distributed example uses a 10-second window, `distributed_read`, a matching Distributed target, up to 1,000 files or 1 GiB compressed per INSERT, 16 read threads, eight insert threads, a 32 GiB per-query memory limit and 512 MiB insert blocks. It uses direct `s3Cluster` reads with server-configured source credentials. Provision those credentials and the required remote-reader privileges on every reader node before activation, as described under ingestion modes.

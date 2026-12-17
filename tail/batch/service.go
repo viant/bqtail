@@ -260,6 +260,14 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 				if table != window.DestTable {
 					continue
 				}
+			} else if rule.HasClickHouseTargetTemplate() {
+				destination, err := rule.ResolveClickHouseDestination(source)
+				if err != nil {
+					return errors.Wrapf(err, "failed to resolve ClickHouse destination for %v", object.URL())
+				}
+				if destination.Target != window.DestTable {
+					continue
+				}
 			}
 			if candidateTime.After(window.End) || candidateTime.Equal(window.End) {
 				continue

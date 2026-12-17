@@ -292,7 +292,17 @@ func (s *service) newProcess(ctx context.Context, source astorage.Object, rule *
 	}
 	result := stage.NewProcess(request.EventID, stage.NewSource(source.URL(), sourceTime), rule.Info.URL, rule.Async)
 	if !rule.HasBigQuery() && rule.ClickHouseDestination() != nil {
-		result.DestTable = rule.ClickHouseDestination().Target
+		destination, err := rule.ResolveClickHouseDestination(result.Source)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to resolve ClickHouse destination")
+		}
+		result.DestTable = destination.Target
+		if rule.HasClickHouseTargetTemplate() {
+			result.Params, err = rule.Dest.Params(result.Source.URL)
+			if err != nil {
+				return nil, errors.Wrap(err, "failed to expand ClickHouse destination parameters")
+			}
+		}
 		return result, nil
 	}
 	params, err := rule.Dest.Params(result.Source.URL)
