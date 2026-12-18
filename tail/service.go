@@ -161,6 +161,12 @@ func (s *service) tail(ctx context.Context, request *contract.Request, response 
 	var job *load.Job
 	if rule.Batch != nil {
 		job, err = s.tailInBatch(ctx, process, rule, response)
+		var sealed *batch.SealedWindowError
+		if err != nil && rule.UsesWorkflow() && errors.As(err, &sealed) {
+			response.WindowURL = sealed.WindowURL
+			member := workflowSource{URL: process.Source.URL, Generation: generation.Generation, Bytes: source.Size()}
+			return s.checkSealedSource(ctx, rule, process.DestTable, sealed.WindowURL, member)
+		}
 	} else {
 		_, err = s.tailIndividually(ctx, process, rule, response)
 		return err

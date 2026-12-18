@@ -322,6 +322,15 @@ func New(batchURLProvider func(rule *config.Rule) string, storageService afs.Ser
 	}
 }
 
+// SealedWindowError lets the caller distinguish late events from storage failures.
+type SealedWindowError struct {
+	WindowURL string
+}
+
+func (e *SealedWindowError) Error() string {
+	return "workflow admission window is sealed: " + e.WindowURL
+}
+
 func (s *service) checkWorkflowWindowOpen(ctx context.Context, r *config.Rule, window string) error {
 	if !r.UsesWorkflow() {
 		return nil
@@ -331,7 +340,7 @@ func (s *service) checkWorkflowWindowOpen(ctx context.Context, r *config.Rule, w
 		return err
 	}
 	if sealed {
-		return fmt.Errorf("workflow admission window is sealed; retry the source event or reconcile late membership: %s", window)
+		return &SealedWindowError{WindowURL: window}
 	}
 	return nil
 }

@@ -61,7 +61,7 @@ func (s *service) runClickHouseBatch(ctx context.Context, trigger string) error 
 	if err := json.Unmarshal(data, &window); err != nil {
 		return err
 	}
-	if window.WorkflowRule == nil {
+	if window.WorkflowRule == nil || window.WorkflowRule.Batch == nil {
 		return fmt.Errorf("unsupported legacy ClickHouse window; reconcile it and use Dest.ClickHouse")
 	}
 	if window.Process == nil || window.Source == nil || window.URL != windowURL {
@@ -71,11 +71,14 @@ func (s *service) runClickHouseBatch(ctx context.Context, trigger string) error 
 		return fmt.Errorf("ClickHouse window is not due")
 	}
 	rule := window.WorkflowRule
-	if rule.Batch != nil {
-		rule.Batch.Init()
-	}
-	if err := s.workflowCreate(ctx, batch.WorkflowSealURL(window.URL), map[string]bool{"Sealed": true}); err != nil {
-		return err
+	rule.Batch.Init()
+	// Multi-path windows must stop accepting new directories before listing.
+	// A single directory is fixed by the window key and can stay open until
+	// startWorkflow persists the exact source generations.
+	if rule.Batch.MultiPath {
+		if err := s.sealWorkflowWindow(ctx, window.URL); err != nil {
+			return err
+		}
 	}
 	if err := s.batch.MatchWindowDataURLs(ctx, rule, &window); err != nil {
 		return err
