@@ -1,0 +1,41 @@
+# Tested distributed-read settings. Replace the feed, endpoint, target and schema.
+# Credentials for this private GCS bucket must be available on every reader node.
+Async: true
+When:
+  Prefix: /feeds/events/
+  Suffix: .parquet
+Batch:
+  Window:
+    DurationInSec: 10
+Dest:
+  ClickHouse:
+    IngestionMode: distributed_read
+    Cluster: poc
+    Endpoint: https://clickhouse-ingest.example.net
+    Auth:
+      IAM: true
+      IAPClientID: "123456789-example.apps.googleusercontent.com"
+      Credentials:
+        URL: gs://config-bucket/Secrets/clickhouse-ingest.json.enc
+        Key: projects/my-project/locations/us-east4/keyRings/my-ring/cryptoKeys/my-key
+    Target: ingest.events
+    ExpectedEngine: Distributed
+    SourceBucket: source-example
+    ImmutableNames: true
+    Columns:
+      - Name: event_id
+        Type: UInt64
+      - Name: event_time
+        Type: DateTime64(3, 'UTC')
+      - Name: account_id
+        Type: UInt64
+    Batch:
+      MaxFiles: 1000
+      MaxBytes: 1073741824
+    InsertSettings:
+      MaxThreads: 16
+      MaxInsertThreads: 8
+      MaxMemoryUsage: 34359738368
+      MaxExecutionTime: 120
+      MinInsertBlockRows: 0
+      MinInsertBlockBytes: 536870912

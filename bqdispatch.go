@@ -15,9 +15,9 @@ func init() {
 	functions.HTTP("BqDispatch", BqDispatch)
 }
 
-//BqDispatch BigQuery trigger background cloud function entry point
+// BqDispatch BigQuery trigger background cloud function entry point
 func BqDispatch(w http.ResponseWriter, r *http.Request) {
-	_, err := handleDispatchEvent(context.Background())
+	_, err := handleDispatchEvent(r.Context())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}

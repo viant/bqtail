@@ -4,6 +4,11 @@ This library is compatible with Go 1.11+
 
 Please refer to [`CHANGELOG.md`](CHANGELOG.md) if you encounter breaking changes.
 
+The [direct ClickHouse pilot](usage/clickhouse/README.md) ingests immutable GCS
+Parquet files through the existing BqTail/BqDispatch GCS workflow. Configure
+`Dest.ClickHouse` for an additional destination, or use `clickhouse.load` in
+`OnSuccess` to copy the original files after BigQuery finishes.
+
 - [Motivation](#motivation)
 - [Introduction](#introduction)
 - [Tail Service](tail/README.md)

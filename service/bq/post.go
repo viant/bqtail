@@ -41,7 +41,7 @@ func (s *service) schedulePostTask(ctx context.Context, job *bigquery.Job, actio
 	})
 }
 
-//Post post big query job
+// Post post big query job
 func (s *service) Post(ctx context.Context, callerJob *bigquery.Job, action *task.Action) (*bigquery.Job, error) {
 	job, err := s.post(ctx, callerJob, action)
 	if job == nil {
@@ -91,6 +91,9 @@ func (s *service) post(ctx context.Context, job *bigquery.Job, action *task.Acti
 	var err error
 	if job.JobReference, err = s.setJobID(action); err != nil {
 		return nil, err
+	}
+	if action.Meta.WorkflowURL != "" {
+		return s.postWorkflowJob(ctx, job, action)
 	}
 	err = s.schedulePostTask(ctx, job, action)
 	if err != nil {

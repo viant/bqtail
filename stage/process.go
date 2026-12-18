@@ -10,8 +10,9 @@ import (
 	"strings"
 )
 
-//Process represent an injection process
+// Process represent an injection process
 type Process struct {
+	WorkflowURL    string                 `json:",omitempty"`
 	Source         *Source                `json:",omitempty"`
 	ProcessURL     string                 `json:",omitempty"`
 	DoneProcessURL string                 `json:",omitempty"`
@@ -36,7 +37,7 @@ func (p *Process) MoveToFailed(ctx context.Context, fs afs.Service) error {
 	return fs.Move(ctx, p.ProcessURL, p.FailedURL)
 }
 
-//Mode returns action suffix
+// Mode returns action suffix
 func (p *Process) Mode(action string) string {
 	switch action {
 	case shared.ActionQuery, shared.ActionLoad, shared.ActionReload, shared.ActionCopy, shared.ActionExport:
@@ -49,13 +50,13 @@ func (p *Process) Mode(action string) string {
 
 }
 
-//IncStepCount increments and returns step count
+// IncStepCount increments and returns step count
 func (p *Process) IncStepCount() int {
 	p.StepCount++
 	return p.StepCount
 }
 
-//Expander retuns expander map
+// Expander retuns expander map
 func (p Process) Expander(loadURIs []string) data.Map {
 	aMap := data.Map(p.AsMap())
 	aMap[shared.JobSourceKey] = p.TempTable
@@ -67,7 +68,7 @@ func (p Process) Expander(loadURIs []string) data.Map {
 	return aMap
 }
 
-//AsMap returns info map
+// AsMap returns info map
 func (p Process) AsMap() map[string]interface{} {
 	aMap := map[string]interface{}{}
 	_ = toolbox.DefaultConverter.AssignConverted(&aMap, p)
@@ -80,7 +81,7 @@ func (p Process) AsMap() map[string]interface{} {
 	return aMap
 }
 
-//GetOrSetProject initialises project ID
+// GetOrSetProject initialises project ID
 func (p *Process) GetOrSetProject(projectID string) string {
 	if p.ProjectID != "" {
 		projectID = p.ProjectID
@@ -90,12 +91,12 @@ func (p *Process) GetOrSetProject(projectID string) string {
 	return projectID
 }
 
-//IsSyncMode returns sync mode
+// IsSyncMode returns sync mode
 func (p *Process) IsSyncMode() bool {
 	return !p.Async
 }
 
-//NewProcess creates a new process
+// NewProcess creates a new process
 func NewProcess(eventID string, source *Source, ruleURL string, async bool) *Process {
 	return &Process{
 		EventID: eventID,

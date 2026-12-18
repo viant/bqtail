@@ -21,7 +21,9 @@ func (j Job) buildTransientActions(actions *task.Actions) (*task.Actions, error)
 	}
 	tempRef, _ := base.NewTableReference(j.TempTable)
 	dropAction := bq.NewDropAction(j.ProjectID, base.EncodeTableReference(tempRef, false))
-	actions.FinalizeOnSuccess(dropAction)
+	if j.WorkflowURL == "" {
+		actions.FinalizeOnSuccess(dropAction)
+	}
 	dest := j.Rule.Dest
 	load := j.Load
 

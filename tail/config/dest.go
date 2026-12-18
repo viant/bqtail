@@ -6,6 +6,7 @@ import (
 	"github.com/viant/afs/file"
 	"github.com/viant/afs/url"
 	"github.com/viant/bqtail/base"
+	"github.com/viant/bqtail/service/clickhouse"
 	"github.com/viant/bqtail/shared"
 	"github.com/viant/bqtail/stage"
 	"github.com/viant/bqtail/tail/config/pattern"
@@ -30,8 +31,9 @@ const (
 
 // Destination data ingestion destination
 type Destination struct {
-	Table     string `json:"table,omitempty"`
-	Partition string `json:"partition,omitempty"`
+	ClickHouse *clickhouse.Destination `json:",omitempty"`
+	Table      string                  `json:"table,omitempty"`
+	Partition  string                  `json:"partition,omitempty"`
 	//Pattern uses URI relative path (without leading backslash)
 	bigquery.JobConfigurationLoad
 	Pattern            string           `json:",omitempty"`
@@ -46,6 +48,8 @@ type Destination struct {
 	Override           *bool
 	AllowFieldAddition bool   `json:",omitempty"`
 	Expiry             string `json:",omitempty"`
+
+	AllowedClickHouseTargets []string `json:",omitempty"`
 }
 
 // HasTemplate
@@ -85,6 +89,7 @@ func (d Destination) Clone() *Destination {
 	cloned := &Destination{
 		JobConfigurationLoad: d.JobConfigurationLoad,
 		Table:                d.Table,
+		ClickHouse:           d.ClickHouse,
 		Partition:            d.Partition,
 		Pattern:              d.Pattern,
 		Transform:            d.Transform,
@@ -98,6 +103,8 @@ func (d Destination) Clone() *Destination {
 		Override:             d.Override,
 		AllowFieldAddition:   d.AllowFieldAddition,
 		Expiry:               d.Expiry,
+
+		AllowedClickHouseTargets: d.AllowedClickHouseTargets,
 	}
 
 	if len(d.Transform) > 0 {
