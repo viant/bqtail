@@ -2,6 +2,7 @@ package tail
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path"
@@ -28,7 +29,8 @@ import (
 
 type clickHouseTargetFS struct {
 	afs.Service
-	sources []storage.Object
+	sources      []storage.Object
+	rejectClaims *bool
 }
 
 func (f clickHouseTargetFS) Object(ctx context.Context, url string, options ...storage.Option) (storage.Object, error) {
@@ -51,6 +53,9 @@ func (f clickHouseTargetFS) List(context.Context, string, ...storage.Option) ([]
 }
 
 func (f clickHouseTargetFS) Upload(ctx context.Context, url string, mode os.FileMode, content io.Reader, options ...storage.Option) error {
+	if f.rejectClaims != nil && *f.rejectClaims && strings.Contains(url, "/clickhouse-owners/") {
+		return errors.New("claim write interrupted")
+	}
 	err := f.Service.Upload(ctx, url, mode, content, options...)
 	if err != nil && strings.Contains(err.Error(), "precondition failed: 412") {
 		return &googleapi.Error{Code: 412, Message: err.Error()}
@@ -72,11 +77,12 @@ func TestClickHouseTargetBatchAndWorkflow(t *testing.T) {
 	source := func(name string) storage.Object {
 		url := "gs://source-bucket/ready/int/" + name + "/batch/part.parquet"
 		info := file.NewInfo(path.Base(url), 100, file.DefaultFileOsMode, created, false,
-			&gstorage.Object{TimeCreated: created.Format(time.RFC3339Nano)})
+			&gstorage.Object{Generation: 7, TimeCreated: created.Format(time.RFC3339Nano)})
 		return object.New(url, info, nil)
 	}
 	foo, bar := source("bitsy_foo"), source("bitsy_bar")
-	fs := clickHouseTargetFS{Service: afs.New(), sources: []storage.Object{foo, bar}}
+	rejectClaims := true
+	fs := clickHouseTargetFS{Service: afs.New(), sources: []storage.Object{foo, bar}, rejectClaims: &rejectClaims}
 	rule := &config.Rule{
 		Async: true,
 		When:  matcher.Basic{Prefix: "/ready/int/", Suffix: ".parquet"},
@@ -120,9 +126,26 @@ func TestClickHouseTargetBatchAndWorkflow(t *testing.T) {
 	require.NoError(t, tail.batch.MatchWindowDataURLs(ctx, frozenRule, window))
 	require.Equal(t, []string{foo.URL()}, window.URIs)
 
-	require.NoError(t, tail.startWorkflow(ctx, frozenRule, window.Process, window))
+	require.ErrorContains(t, tail.startWorkflow(ctx, frozenRule, window.Process, window), "claim write interrupted")
 	var workflow clickHouseWorkflow
 	require.NoError(t, tail.workflowRead(ctx, window.Process.WorkflowURL+"/flow.json", &workflow))
+	require.Len(t, workflow.Sources, 1)
+	require.EqualValues(t, 7, workflow.Sources[0].Generation)
+	published, err := tail.workflowExists(ctx, workflow.WindowURL)
+	require.NoError(t, err)
+	require.False(t, published, "publish a continuation only after claims complete")
+	intake, err := tail.workflowExists(ctx, window.URL)
+	require.NoError(t, err)
+	require.True(t, intake, "keep the intake window for a retry")
+
+	rejectClaims = false
+	require.NoError(t, tail.startWorkflow(ctx, frozenRule, window.Process, window))
+	ready, err := tail.workflowExists(ctx, workflow.StateURL+"/ready")
+	require.NoError(t, err)
+	require.True(t, ready)
+	published, err = tail.workflowExists(ctx, workflow.WindowURL)
+	require.NoError(t, err)
+	require.True(t, published)
 	require.Equal(t, "ingest.bitsy_foo", workflow.Rule.ClickHouseDestination().Target)
 	require.False(t, workflow.Rule.HasBigQuery())
 	require.Equal(t, frozenRule.Identity(), workflow.Rule.Identity())
