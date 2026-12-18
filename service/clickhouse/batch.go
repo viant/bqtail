@@ -310,9 +310,11 @@ func (c *Client) verifyChunk(ctx context.Context, fs afs.Service, key string, m 
 	prefix := d.SourceBucket + "/" + m.Prefix
 	expected := make(map[string]struct{}, len(names))
 	limit := int64(128)
+	// ClickHouse JSON can escape forward slashes in the GCS object path.
+	escapedPrefixLength := len(prefix) + strings.Count(prefix, "/")
 	for _, name := range names {
 		expected[prefix+name] = struct{}{}
-		limit += int64(len(prefix) + len(name) + 3)
+		limit += int64(escapedPrefixLength + len(name) + 3)
 	}
 	actual, err := c.queryWithLimit(ctx, d, id+"-verify", sql, settings, limit)
 	if err != nil {
