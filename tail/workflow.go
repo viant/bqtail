@@ -117,9 +117,11 @@ func flattenWorkflow(actions []*task.Action, parent int, failure bool, nodes *[]
 func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Process, w *batch.Window) error {
 	input := []string{p.Source.URL}
 	seed := p.Source.URL + "/" + p.Source.Time.Format(time.RFC3339Nano)
+	var listed []*batch.Resource
 	if w != nil {
 		input = w.URIs
 		seed = w.URL
+		listed = w.Resources
 	}
 	id := workflowHash(r.Identity() + "/" + seed)
 	state := url.Join(s.config.AsyncTaskURL, "clickhouse-state", "flow-"+id)
@@ -144,7 +146,7 @@ func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Pr
 			frozenRule.Dest = &config.Destination{ClickHouse: dest}
 			r = &frozenRule
 		}
-		sources, err := captureWorkflowSources(ctx, s.fs, input)
+		sources, err := captureWorkflowSources(ctx, s.fs, input, listed)
 		if err != nil {
 			return err
 		}
@@ -175,8 +177,12 @@ func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Pr
 		}
 	}
 
-	if err = s.workflowCreate(ctx, f.WindowURL, workflowTrigger{1, state}); err != nil {
-		return err
+	trigger := workflowTrigger{1, state}
+	if w == nil {
+		// A single-file event has no intake window to resume after it claims the source.
+		if err = s.workflowCreate(ctx, f.WindowURL, trigger); err != nil {
+			return err
+		}
 	}
 	if ready, e := s.workflowExists(ctx, f.StateURL+"/ready"); e != nil {
 		return e
@@ -189,6 +195,10 @@ func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Pr
 		}
 	}
 	if w != nil {
+		// Keep the intake window available until the ready workflow can be dispatched.
+		if err = s.workflowCreate(ctx, f.WindowURL, trigger); err != nil {
+			return err
+		}
 		if err = s.fs.Delete(ctx, w.URL, option.NewObjectKind(true)); err != nil && !base.IsNotFoundError(err) {
 			return err
 		}
@@ -717,7 +727,7 @@ func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkf
 			continue
 		}
 		dir := source.URL[:strings.LastIndex(source.URL, "/")+1]
-		groups[dir] = append(groups[dir], clickhouse.Object{URL: source.URL, Bytes: source.Bytes})
+		groups[dir] = append(groups[dir], clickhouse.Object{URL: source.URL, Bytes: source.Bytes, Generation: source.Generation})
 	}
 	if len(groups) == 0 {
 		return workflowLoadResult{Destination: d, NotApplicable: true}, nil
@@ -763,7 +773,7 @@ func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkf
 		if err = client.Process(ctx, s.fs, stateURL, objects[0].URL, d, func() ([]clickhouse.Object, error) { return objects, nil }); err != nil {
 			return result, err
 		}
-		if err = client.Verify(ctx, s.fs, stateURL); err != nil {
+		if err = client.Verify(ctx, s.fs, stateURL, objects...); err != nil {
 			return result, err
 		}
 		relation, err := client.Relation(ctx, s.fs, stateURL)

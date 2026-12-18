@@ -18,10 +18,14 @@ import (
 	"github.com/viant/afs/url"
 	"github.com/viant/bqtail/base"
 	"github.com/viant/bqtail/shared"
+	"github.com/viant/bqtail/tail/batch"
 	"github.com/viant/bqtail/tail/config"
 	"github.com/viant/bqtail/task"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/api/googleapi"
 )
+
+const maxConcurrentWorkflowClaims = 8
 
 func validWorkflowSourceURL(raw string) bool {
 	rest, ok := strings.CutPrefix(raw, "gs://")
@@ -29,13 +33,28 @@ func validWorkflowSourceURL(raw string) bool {
 	return ok && found && bucket != "" && key != "" && key != "." && key != ".." && !strings.HasPrefix(key, "/") && !strings.HasPrefix(key, "../") && path.Clean(key) == key && !strings.ContainsRune(raw, '\x00')
 }
 
-func captureWorkflowSources(ctx context.Context, fs afs.Service, urls []string) ([]workflowSource, error) {
+func captureWorkflowSources(ctx context.Context, fs afs.Service, urls []string, listed []*batch.Resource) ([]workflowSource, error) {
+	listedByURL := make(map[string]workflowSource, len(listed))
+	for _, resource := range listed {
+		if resource == nil || resource.Generation <= 0 || resource.Bytes < 0 {
+			continue
+		}
+		source := workflowSource{URL: resource.URL, Bytes: resource.Bytes, Generation: resource.Generation}
+		if previous, ok := listedByURL[source.URL]; ok && previous != source {
+			return nil, fmt.Errorf("conflicting GCS metadata for %s", source.URL)
+		}
+		listedByURL[source.URL] = source
+	}
 	ordered := slices.Clone(urls)
 	slices.Sort(ordered)
 	var result []workflowSource
 	for _, raw := range slices.Compact(ordered) {
 		if !validWorkflowSourceURL(raw) {
 			return nil, fmt.Errorf("invalid GCS workflow source %q", raw)
+		}
+		if source, ok := listedByURL[raw]; ok {
+			result = append(result, source)
+			continue
 		}
 		gen := &option.Generation{}
 		obj, err := fs.Object(ctx, raw, gen, option.NewObjectKind(true))
@@ -90,26 +109,41 @@ func (s *service) claimWorkflowSources(ctx context.Context, f *clickHouseWorkflo
 	if err != nil {
 		return err
 	}
+	group, claimCtx := errgroup.WithContext(ctx)
+	group.SetLimit(maxConcurrentWorkflowClaims)
 	for _, source := range f.Sources {
-		key, err := sourceOwnerKey(f.Rule, source.URL, source.Generation)
-		if err != nil {
-			return err
+		if claimCtx.Err() != nil {
+			break
 		}
-		location := url.Join(s.config.AsyncTaskURL, "clickhouse-owners", key+".json")
-		err = s.fs.Upload(ctx, location, file.DefaultFileOsMode, bytes.NewReader(body), option.NewGeneration(true, 0))
-		if err == nil {
-			continue
-		}
-		if !base.IsPreconditionFailed(err) {
-			return err
-		}
-		owner, err := s.workflowSourceOwner(ctx, f.Rule, source.URL, source.Generation)
-		if err != nil {
-			return err
-		}
-		if owner != f.StateURL {
-			return fmt.Errorf("workflow on hold: %s generation %d already claimed by %q", source.URL, source.Generation, owner)
-		}
+		group.Go(func() error {
+			return s.claimWorkflowSource(claimCtx, f, source, body)
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (s *service) claimWorkflowSource(ctx context.Context, f *clickHouseWorkflow, source workflowSource, body []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key, err := sourceOwnerKey(f.Rule, source.URL, source.Generation)
+	if err != nil {
+		return err
+	}
+	location := url.Join(s.config.AsyncTaskURL, "clickhouse-owners", key+".json")
+	err = s.fs.Upload(ctx, location, file.DefaultFileOsMode, bytes.NewReader(body), option.NewGeneration(true, 0))
+	if err == nil || !base.IsPreconditionFailed(err) {
+		return err
+	}
+	owner, err := s.workflowSourceOwner(ctx, f.Rule, source.URL, source.Generation)
+	if err != nil {
+		return err
+	}
+	if owner != f.StateURL {
+		return fmt.Errorf("workflow on hold: %s generation %d already claimed by %q", source.URL, source.Generation, owner)
 	}
 	return nil
 }

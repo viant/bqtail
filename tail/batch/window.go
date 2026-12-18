@@ -21,9 +21,10 @@ type Info struct {
 }
 
 type Resource struct {
-	URL     string
-	ModTime time.Time
-	Bytes   int64 `json:",omitempty"`
+	URL        string
+	ModTime    time.Time
+	Bytes      int64 `json:",omitempty"`
+	Generation int64 `json:",omitempty"`
 }
 
 // Window represent batching window

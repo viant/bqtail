@@ -15,6 +15,7 @@ import (
 	"github.com/viant/bqtail/shared"
 	"github.com/viant/bqtail/stage"
 	"github.com/viant/bqtail/tail/config"
+	gstorage "google.golang.org/api/storage/v1"
 	"log"
 	"path"
 	"strconv"
@@ -279,6 +280,9 @@ func (s *service) matchData(ctx context.Context, window *Window, rule *config.Ru
 			resource := &Resource{URL: object.URL(), ModTime: object.ModTime()}
 			if rule.UsesWorkflow() {
 				resource.Bytes = object.Size()
+				if meta, ok := object.Sys().(*gstorage.Object); ok && meta != nil {
+					resource.Generation = meta.Generation
+				}
 			}
 			window.Resources = append(window.Resources, resource)
 		}
