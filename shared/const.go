@@ -2,6 +2,9 @@ package shared
 
 import "time"
 
+// ClickHouseWindowPrefix identifies window markers handled by the ClickHouse dispatcher.
+const ClickHouseWindowPrefix = "clickhouse@"
+
 //Process status
 const (
 	//StatusOK response status
