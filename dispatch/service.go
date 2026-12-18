@@ -24,9 +24,11 @@ import (
 	"github.com/viant/bqtail/stage/activity"
 	"github.com/viant/bqtail/task"
 	"github.com/viant/toolbox"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/api/bigquery/v2"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -220,7 +222,7 @@ func (s *service) cleanupScheduled(ctx context.Context, schedules project.Schedu
 			return
 		}
 		if age := now.Sub(event.ModTime()); age > 24*time.Hour {
-			batchURL := strings.Replace(k, shared.WindowExtScheduled, shared.WindowExt, 1)
+			batchURL := strings.TrimSuffix(k, shared.WindowExtScheduled) + shared.WindowExt
 			if !schedules.HasBatch(batchURL) {
 				_ = s.fs.Delete(ctx, k)
 				count++
@@ -313,7 +315,11 @@ func (s *service) dispatchEvents(ctx context.Context, waitGroup *sync.WaitGroup,
 			if ctx.Err() != nil {
 				return
 			}
-			if err := s.processBatch(ctx, response, item, projectEvents.Performance, batches); err != nil && !isDispatchCancellation(ctx, err) {
+			due, err := dueWindow(item, time.Now())
+			if due != nil {
+				err = s.publishClickHouseWindow(ctx, item)
+			}
+			if err != nil && !isDispatchCancellation(ctx, err) {
 				response.AddError(err)
 			}
 		}
@@ -533,69 +539,126 @@ func (s *service) notify(ctx context.Context, job *contract.Job, events *project
 	return s.fs.Move(ctx, job.URL, taskURL, option.NewObjectKind(true))
 }
 
-func (s *service) dispatchBatchEvents(ctx context.Context, response *contract.Response, projectObjects *project.Events, scheduled project.ScheduleBatches) (err error) {
-	objects := projectObjects.Items
-	perf := projectObjects.Performance
-	if len(objects) == 0 {
-		return nil
-	}
+// Bound independent GCS operations per project. Admission stays on the dispatch
+// goroutine so workers cannot race the project's load budget or each other.
+const batchDispatchConcurrency = 8
+
+func (s *service) dispatchBatchEvents(ctx context.Context, response *contract.Response, events *project.Events, scheduled project.ScheduleBatches) error {
 	response.Lock()
-	response.BatchCount = len(objects)
+	response.BatchCount = len(events.Items)
 	response.UnLock()
-	for _, obj := range objects {
+
+	type window struct {
+		object astorage.Object
+		due    time.Time
+	}
+	now := time.Now()
+	var pending []window
+	var expired []string
+	var firstErr error
+	maxDelay := s.getMaxTriggerDelay()
+	for _, obj := range events.Items {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		due, err := dueWindow(obj, now)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if due == nil {
+			continue
+		}
+		if marker := scheduled.Scheduled[scheduleURL(obj.URL())]; marker != nil {
+			// A backlogged window may already be hours old when first scheduled.
+			if now.Sub(marker.ModTime()) > maxDelay && now.Sub(*due) > maxDelay {
+				expired = append(expired, obj.URL())
+			}
+			continue
+		}
+		pending = append(pending, window{obj, *due})
+	}
+
+	// Object listings are ordered by table name. Under sustained load this
+	// otherwise starves tables at the end of the listing indefinitely.
+	slices.SortStableFunc(pending, func(a, b window) int { return a.due.Compare(b.due) })
+	var work errgroup.Group
+	work.SetLimit(batchDispatchConcurrency)
+	perf := events.Performance
+	for _, item := range pending {
+		if ctx.Err() != nil || !s.canNotify(shared.ActionLoad, perf) {
+			break
+		}
+		if response.HasBatch(item.object.URL()) {
+			continue
+		}
+		perf.Running.BatchJobs++
+		perf.Running.LoadJobs++
+		response.AddBatch(item.object.URL(), item.due)
+		work.Go(func() error {
+			return s.publishBigQueryWindow(ctx, item.object)
+		})
+	}
+	for _, batchURL := range expired {
 		if ctx.Err() != nil {
 			break
 		}
-		if e := s.processBatch(ctx, response, obj, perf, scheduled); err == nil && e != nil && !isDispatchCancellation(ctx, e) {
-			err = e
-		}
+		work.Go(func() error {
+			return s.cleanupBigQueryWindow(ctx, batchURL)
+		})
 	}
-	return err
+	if err := errors.Join(firstErr, work.Wait()); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
-func (s *service) processBatch(ctx context.Context, response *contract.Response, obj astorage.Object, perf *contract.Performance, scheduled project.ScheduleBatches) error {
+func dueWindow(obj astorage.Object, now time.Time) (*time.Time, error) {
 	if obj.IsDir() || path.Ext(obj.Name()) != shared.WindowExt {
-		return nil
+		return nil, nil
 	}
-	batchURL := obj.URL()
-	if response.HasBatch(batchURL) {
-		return nil
+	due, err := URLToWindowEndTime(obj.URL())
+	if err != nil {
+		return nil, err
 	}
-	dueTime, e := URLToWindowEndTime(batchURL)
-	if e != nil {
-		return e
+	if !now.After(due.Add(shared.StorageListVisibilityDelayMs * time.Millisecond)) {
+		return nil, nil
 	}
-	if !time.Now().After(dueTime.Add(shared.StorageListVisibilityDelayMs * time.Millisecond)) {
-		return nil
+	return due, nil
+}
+
+func scheduleURL(window string) string {
+	return strings.TrimSuffix(window, shared.WindowExt) + shared.WindowExtScheduled
+}
+
+func (s *service) publishBigQueryWindow(ctx context.Context, obj astorage.Object) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if strings.HasPrefix(obj.Name(), shared.ClickHouseWindowPrefix) {
-		return s.publishClickHouseWindow(ctx, obj)
-	}
-	scheduledURL := strings.Replace(batchURL, shared.WindowExt, shared.WindowExtScheduled, 1)
-	isScheduled := scheduled.HasSchedule(scheduledURL)
-	if isScheduled {
-		if time.Now().After(dueTime.Add(s.getMaxTriggerDelay())) {
-			fmt.Printf("removing stalled scheduled batch: %v\n", scheduledURL)
-			//at this point batch should have been completed, thus deleting .win and .wins pair
-			_ = s.fs.Delete(ctx, batchURL)
-			_ = s.fs.Delete(ctx, scheduledURL)
+	marker := scheduleURL(obj.URL())
+	if err := s.fs.Upload(ctx, marker, file.DefaultFileOsMode, strings.NewReader("."), option.NewGeneration(true, 0)); err != nil {
+		if base.IsPreconditionFailed(err) {
+			return nil
 		}
-		return nil
+		return fmt.Errorf("schedule BigQuery window %s: %w", obj.Name(), err)
 	}
-	if !s.canNotify(shared.ActionLoad, perf) {
-		return nil
+	dest := url.Join("gs://"+s.config.TriggerBucket, s.config.BatchPrefix, obj.Name())
+	if err := s.fs.Copy(ctx, obj.URL(), dest, option.NewObjectKind(true)); err != nil {
+		return fmt.Errorf("copy BigQuery trigger %s: %w", obj.Name(), err)
 	}
-	perf.Metric(shared.RunningState).BatchJobs++
-	perf.Metric(shared.RunningState).LoadJobs++
-	response.AddBatch(obj.URL(), *dueTime)
-	baseURL := fmt.Sprintf("gs://%v%v", s.config.TriggerBucket, s.config.BatchPrefix)
-	destURL := url.Join(baseURL, obj.Name())
-	if err := s.fs.Upload(ctx, scheduledURL, file.DefaultFileOsMode, strings.NewReader("."), option.NewGeneration(true, 0)); err == nil {
-		if err = s.fs.Copy(ctx, batchURL, destURL, option.NewObjectKind(true)); err != nil {
+	return nil
+}
+
+func (s *service) cleanupBigQueryWindow(ctx context.Context, window string) error {
+	for _, location := range []string{window, scheduleURL(window)} {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		err := s.fs.Delete(ctx, location, option.NewObjectKind(true))
+		if err != nil && !base.IsNotFoundError(err) && !IsNotFound(err) {
+			return fmt.Errorf("clean up BigQuery window %s: %w", location, err)
+		}
 	}
-	return e
+	return nil
 }
 
 func (s *service) publishClickHouseWindow(ctx context.Context, obj astorage.Object) error {

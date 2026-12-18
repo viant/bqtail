@@ -48,7 +48,7 @@ func (r *Registry) AddScheduled(object storage.Object) {
 func (r *Registry) AddBatch(object storage.Object) {
 	r.mux.Lock()
 	defer r.mux.Unlock()
-	r.Scheduled[object.URL()] = object
+	r.batches[object.URL()] = true
 }
 
 
