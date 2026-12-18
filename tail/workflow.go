@@ -717,7 +717,7 @@ func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkf
 			continue
 		}
 		dir := source.URL[:strings.LastIndex(source.URL, "/")+1]
-		groups[dir] = append(groups[dir], clickhouse.Object{URL: source.URL, Bytes: source.Bytes})
+		groups[dir] = append(groups[dir], clickhouse.Object{URL: source.URL, Bytes: source.Bytes, Generation: source.Generation})
 	}
 	if len(groups) == 0 {
 		return workflowLoadResult{Destination: d, NotApplicable: true}, nil
@@ -763,7 +763,7 @@ func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkf
 		if err = client.Process(ctx, s.fs, stateURL, objects[0].URL, d, func() ([]clickhouse.Object, error) { return objects, nil }); err != nil {
 			return result, err
 		}
-		if err = client.Verify(ctx, s.fs, stateURL); err != nil {
+		if err = client.Verify(ctx, s.fs, stateURL, objects...); err != nil {
 			return result, err
 		}
 		relation, err := client.Relation(ctx, s.fs, stateURL)
