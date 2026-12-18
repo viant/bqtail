@@ -101,6 +101,36 @@ func (s *service) workflowSourceOwner(ctx context.Context, rule *config.Rule, so
 	return owner, nil
 }
 
+// A delayed event can arrive after discovery but before its individual claim.
+// Only acknowledge a frozen member with a durable path to completion. Never
+// reopen an intake, add a file to the manifest, or issue a second load here.
+func (s *service) checkSealedSource(ctx context.Context, rule *config.Rule, target, windowURL string, source workflowSource) error {
+	id, state, continuation := s.workflowLocation(rule, windowURL)
+	var f clickHouseWorkflow
+	if err := s.workflowRead(ctx, state+"/flow.json", &f); err != nil {
+		return fmt.Errorf("check sealed workflow %s: %w", state, err)
+	}
+	if f.WorkflowVersion != 1 || f.ID != id || f.StateURL != state || f.WindowURL != continuation ||
+		f.Rule == nil || f.Rule.Identity() != rule.Identity() || f.Process == nil || f.Process.DestTable != target {
+		return fmt.Errorf("invalid frozen workflow for %s", windowURL)
+	}
+	if source.Generation <= 0 || source.Bytes < 0 || !slices.Contains(f.Sources, source) {
+		return fmt.Errorf("reconcile late source %s generation %d outside frozen workflow %s", source.URL, source.Generation, state)
+	}
+	// Handoff publishes the continuation before deleting the intake. Check in
+	// that order so a concurrent transition cannot look like an orphan.
+	for _, marker := range []string{windowURL, f.WindowURL, state + "/done"} {
+		exists, err := s.workflowExists(ctx, marker)
+		if err != nil {
+			return fmt.Errorf("check dispatch marker %s: %w", marker, err)
+		}
+		if exists {
+			return nil
+		}
+	}
+	return fmt.Errorf("frozen workflow %s has no dispatch window or completion marker; reconcile before replay", state)
+}
+
 func (s *service) claimWorkflowSources(ctx context.Context, f *clickHouseWorkflow) error {
 	if f == nil || f.StateURL == "" {
 		return fmt.Errorf("missing workflow state URL")

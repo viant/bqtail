@@ -3,6 +3,7 @@ package tail
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -40,7 +41,7 @@ func (f clickHouseTargetFS) Object(ctx context.Context, url string, options ...s
 		}
 		for _, opt := range options {
 			if generation, ok := opt.(*option.Generation); ok {
-				generation.Generation = 1
+				generation.Generation = source.Sys().(*gstorage.Object).Generation
 			}
 		}
 		return source, nil
@@ -100,7 +101,7 @@ func TestClickHouseTargetBatchAndWorkflow(t *testing.T) {
 	rule.Batch.Init()
 	tail := &service{
 		fs:     fs,
-		config: &Config{Config: base.Config{AsyncTaskURL: "mem://localhost/" + t.Name()}},
+		config: &Config{Config: base.Config{AsyncTaskURL: "mem://localhost/" + t.Name() + fmt.Sprint(time.Now().UnixNano())}},
 	}
 	tail.batch = batch.New(tail.config.TaskURL, fs)
 

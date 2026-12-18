@@ -16,6 +16,12 @@ New extension workflows persist a frozen rule, source generations and original e
 
 Source deletion is generation-protected, reports actual failures, and waits for required source loads. The original objects must stay immutable through load, query and reconciliation. A known terminal load/action validation failure selects its failure hooks; a submitted operation with a lost acknowledgment is held for reconciliation, not automatically reinserted. Notifications remain at-least-once. BigQuery failure in a new combined workflow retains original inputs instead of running the legacy quarantine/subset-retry path; BigQuery-only recovery is unchanged.
 
+### Late file notifications
+
+For a single directory, BQTail persists the file list in `flow.json` before sealing the window. A multi-path rule seals directory registration before discovery. When a file notification arrives after sealing but before its individual claim, BQTail checks the rule, destination, file URL, generation, and size against the saved workflow. It acknowledges a matching file if the intake window, continuation window, or completion marker still exists. This acknowledgement confirms batch membership. Check `done` and the destination checkpoints to verify delivery.
+
+If the source changed, the manifest is unavailable, or both windows disappeared before completion, BQTail reports a retryable error. Reconcile the saved workflow and its checkpoints before replaying. Removing the seal or re-uploading a file under a new name can create a duplicate load.
+
 ### Conservative defaults
 
 These are BqTail defaults applied field by field at rule decoding; they do not modify BigQuery settings or an in-flight frozen plan.

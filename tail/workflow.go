@@ -112,6 +112,17 @@ func flattenWorkflow(actions []*task.Action, parent int, failure bool, nodes *[]
 	}
 }
 
+func (s *service) workflowLocation(rule *config.Rule, seed string) (id, state, continuation string) {
+	id = workflowHash(rule.Identity() + "/" + seed)
+	state = url.Join(s.config.AsyncTaskURL, "clickhouse-state", "flow-"+id)
+	continuation = url.Join(s.config.AsyncTaskURL, shared.ClickHouseWindowPrefix+"flow-"+id+"_0.win")
+	return id, state, continuation
+}
+
+func (s *service) sealWorkflowWindow(ctx context.Context, windowURL string) error {
+	return s.workflowCreate(ctx, batch.WorkflowSealURL(windowURL), map[string]bool{"Sealed": true})
+}
+
 // startWorkflow freezes membership before either destination can write. Pending windows
 // remain in BqDispatch's existing GCS namespace until every continuation is durable.
 func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Process, w *batch.Window) error {
@@ -123,8 +134,7 @@ func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Pr
 		seed = w.URL
 		listed = w.Resources
 	}
-	id := workflowHash(r.Identity() + "/" + seed)
-	state := url.Join(s.config.AsyncTaskURL, "clickhouse-state", "flow-"+id)
+	id, state, continuation := s.workflowLocation(r, seed)
 	var f clickHouseWorkflow
 	exists, err := s.workflowExists(ctx, state+"/flow.json")
 	if err != nil {
@@ -152,7 +162,7 @@ func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Pr
 		}
 		f = clickHouseWorkflow{WorkflowVersion: 1, ID: id, StateURL: state, Rule: r, Process: p, Sources: sources}
 		f.Process.WorkflowURL = state
-		f.WindowURL = url.Join(s.config.AsyncTaskURL, shared.ClickHouseWindowPrefix+"flow-"+id+"_0.win")
+		f.WindowURL = continuation
 		flattenWorkflow(r.OnSuccess, -1, false, &f.Nodes)
 		flattenWorkflow(r.OnFailure, -1, true, &f.Nodes)
 		if len(f.Nodes) > 900 {
@@ -167,13 +177,26 @@ func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Pr
 		return err
 	}
 	f = frozen
-	membership := map[string]bool{}
+	if w != nil && !r.Batch.MultiPath {
+		if err = s.sealWorkflowWindow(ctx, w.URL); err != nil {
+			return err
+		}
+	}
+	membership := make(map[string]workflowSource, len(f.Sources))
 	for _, src := range f.Sources {
-		membership[src.URL] = true
+		membership[src.URL] = src
 	}
 	for _, source := range input {
-		if !membership[source] {
+		if _, ok := membership[source]; !ok {
 			return fmt.Errorf("workflow membership changed; retain the window for reconciliation: %s", source)
+		}
+	}
+	for _, resource := range listed {
+		if resource == nil || resource.Generation <= 0 {
+			continue
+		}
+		if src := membership[resource.URL]; src.Generation != resource.Generation || src.Bytes != resource.Bytes {
+			return fmt.Errorf("workflow source changed; reconcile %s generation %d before resuming", resource.URL, resource.Generation)
 		}
 	}
 
