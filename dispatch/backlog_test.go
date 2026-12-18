@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -25,13 +26,14 @@ import (
 
 type dispatchStorage struct {
 	afs.Service
-	items   []storage.Object
-	started chan string
-	release chan struct{}
-	fail    map[string]error
-	mu      sync.Mutex
-	copied  []string
-	deleted []string
+	items     []storage.Object
+	listDelay time.Duration
+	started   chan string
+	release   chan struct{}
+	fail      map[string]error
+	mu        sync.Mutex
+	copied    []string
+	deleted   []string
 }
 
 func (f *dispatchStorage) add(name string, modified time.Time) {
@@ -40,6 +42,7 @@ func (f *dispatchStorage) add(name string, modified time.Time) {
 }
 
 func (f *dispatchStorage) List(context.Context, string, ...storage.Option) ([]storage.Object, error) {
+	time.Sleep(f.listDelay)
 	return f.items, nil
 }
 
@@ -163,4 +166,47 @@ func TestBigQueryBatchCancellation(t *testing.T) {
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.Empty(t, fs.copied)
 	require.Less(t, len(fs.started), batchDispatchConcurrency)
+}
+
+func TestDispatchPollInterval(t *testing.T) {
+	t.Setenv("FUNCTION_TIMEOUT_SEC", "")
+	for _, tc := range []struct {
+		name      string
+		listDelay time.Duration
+		interval  time.Duration
+		idle      bool
+		failure   error
+	}{
+		{name: "fast batch", listDelay: time.Second, interval: 3 * time.Second},
+		{name: "slow batch", listDelay: 5 * time.Second, interval: 5 * time.Second},
+		{name: "idle", listDelay: 5 * time.Second, interval: 8 * time.Second, idle: true},
+		{name: "failed", listDelay: 5 * time.Second, interval: 8 * time.Second, failure: errors.New("storage unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				fs := &dispatchStorage{listDelay: tc.listDelay}
+				if !tc.idle {
+					fs.add("project:table_1.win", time.Now())
+				}
+				if tc.failure != nil {
+					fs.fail = map[string]error{"project:table_1.wis": tc.failure}
+				}
+				s := &service{fs: fs, config: &Config{}}
+				s.config.TriggerBucket = "trigger"
+				s.config.BatchPrefix = shared.BatchPrefix
+				var ends []time.Time
+				s.SetCycleHook(func(end time.Time) {
+					ends = append(ends, end)
+					if len(ends) == 2 {
+						cancel()
+					}
+				})
+				s.Dispatch(ctx)
+				require.Len(t, ends, 2)
+				require.Equal(t, tc.interval, ends[1].Sub(ends[0]))
+			})
+		})
+	}
 }

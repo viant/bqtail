@@ -156,6 +156,12 @@ func (s *service) dispatch(ctx context.Context, response *contract.Response) err
 				return err
 			}
 		}
+		// Count work toward the poll interval only for a busy, successful
+		// cycle. The aggregate response may retain errors from earlier cycles.
+		delay := 2 * thinkTime
+		if len(cycle.Batched) > 0 && cycle.Error == "" {
+			delay -= time.Since(cycle.Started)
+		}
 		cycle.Started = response.Started
 		cycle.Cycles = response.Cycles + 1
 		cycle.GetCount += response.GetCount
@@ -173,9 +179,11 @@ func (s *service) dispatch(ctx context.Context, response *contract.Response) err
 		if s.cycleHook != nil {
 			s.cycleHook(time.Now())
 		}
-		select {
-		case <-time.After(2 * thinkTime):
-		case <-ctx.Done():
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+			}
 		}
 	}
 	return dispatchContextErr(ctx)
@@ -192,8 +200,10 @@ func (s *service) dispatchCycle(ctx context.Context, response *contract.Response
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	listed := time.Now()
+	groups := registry.Events()
 	var work sync.WaitGroup
-	for _, events := range registry.Events() {
+	for _, events := range groups {
 		fmt.Printf("Processing: %v:%v %v\n", events.Region, events.ProjectID, len(events.Items))
 		work.Add(1)
 		go s.dispatchEvents(ctx, &work, response, events, registry.ScheduleBatches)
@@ -204,10 +214,14 @@ func (s *service) dispatchCycle(ctx context.Context, response *contract.Response
 	if ctx.Err() != nil {
 		return nil
 	}
+	dispatched := time.Now()
 	if err := s.logPerformance(ctx, response); err != nil {
 		shared.LogF("%v\n", err)
 	}
-	for _, events := range registry.Events() {
+	shared.LogF("dispatch cycle groups=%d batches=%d list_ms=%d dispatch_ms=%d journal_ms=%d\n",
+		len(groups), len(response.Batched), listed.Sub(response.Started).Milliseconds(),
+		dispatched.Sub(listed).Milliseconds(), time.Since(dispatched).Milliseconds())
+	for _, events := range groups {
 		shared.LogF("%v\n", events.Performance)
 	}
 	return nil
@@ -236,7 +250,11 @@ func (s *service) cleanupScheduled(ctx context.Context, schedules project.Schedu
 
 func (s *service) listProjectEvents(ctx context.Context) (*project.Registry, error) {
 	registry := project.NewRegistry()
-	events, err := s.fs.List(ctx, s.config.AsyncTaskURL)
+	// Exclude batch location and workflow state directories before AFS
+	// materializes an object and URL for every prefix in the task bucket.
+	events, err := s.fs.List(ctx, s.config.AsyncTaskURL, option.Match(func(_ string, info os.FileInfo) bool {
+		return !info.IsDir() || strings.HasPrefix(info.Name(), shared.TempProjectPrefix)
+	}))
 	if err != nil {
 		return nil, err
 	}
@@ -541,7 +559,7 @@ func (s *service) notify(ctx context.Context, job *contract.Job, events *project
 
 // Bound independent GCS operations per project. Admission stays on the dispatch
 // goroutine so workers cannot race the project's load budget or each other.
-const batchDispatchConcurrency = 8
+const batchDispatchConcurrency = 24
 
 func (s *service) dispatchBatchEvents(ctx context.Context, response *contract.Response, events *project.Events, scheduled project.ScheduleBatches) error {
 	response.Lock()
