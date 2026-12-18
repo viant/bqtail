@@ -13,6 +13,7 @@ import (
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
 	"github.com/stretchr/testify/require"
+	"github.com/viant/afs"
 )
 
 func TestConfirmEmptyParquet(t *testing.T) {
@@ -52,14 +53,30 @@ func TestConfirmEmptyParquet(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
-			err = confirmEmptyParquet(context.Background(), []Object{{
-				URL: "gs://test-bucket/batch/source.parquet", Bytes: int64(len(data)), Generation: 7,
-			}})
+			// GROUP BY produces no row at all for a chunk of empty files.
+			ch := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"rows":0,"data":[]}`))
+			}))
+			defer ch.Close()
+			client, err := NewClient("test-user", "test-password")
+			require.NoError(t, err)
+			client.http = ch.Client()
+			fs := afs.New()
+			ctx := context.Background()
+			state := "mem://localhost/" + t.Name()
+			prepareVerification(t, fs, ch.URL, state, "batch/", []chunk{{Names: []string{"source.parquet"}}})
+			err = client.Verify(ctx, fs, state, Object{
+				URL: "gs://source-bucket/batch/source.parquet", Bytes: int64(len(data)), Generation: 7,
+			})
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 			} else {
 				require.NoError(t, err)
 			}
+			key, _ := chunkKey(state, 0)
+			verified, err := fs.Exists(ctx, key+".verified")
+			require.NoError(t, err)
+			require.Equal(t, tc.wantErr == "", verified)
 		})
 	}
 }

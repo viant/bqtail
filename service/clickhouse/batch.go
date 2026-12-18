@@ -7,9 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -258,91 +256,4 @@ func create(ctx context.Context, fs afs.Service, location string, body []byte) (
 		return false, nil
 	}
 	return err == nil, err
-}
-
-func (c *Client) Verify(ctx context.Context, fs afs.Service, stateURL string, sources ...Object) error {
-	m, err := readManifest(ctx, fs, stateURL+"/manifest.json")
-	if err != nil {
-		return err
-	}
-	if err := m.validate(); err != nil {
-		return err
-	}
-	sourcesByURL := make(map[string]Object, len(sources))
-	for _, source := range sources {
-		sourcesByURL[source.URL] = source
-	}
-	for i, chunk := range m.Batches {
-		key, id := chunkKey(stateURL, i)
-		written, err := fs.Exists(ctx, key+".written", option.NewObjectKind(true))
-		if err != nil {
-			return err
-		}
-		if !written {
-			return fmt.Errorf("batch %s has no durable INSERT acknowledgement", id)
-		}
-		if err := c.verifyChunk(ctx, fs, key, m, id, chunk.Names, sourcesByURL); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *Client) verifyChunk(ctx context.Context, fs afs.Service, key string, m *manifest, id string, names []string, sources map[string]Object) error {
-	verified, err := fs.Exists(ctx, key+".verified", option.NewObjectKind(true))
-	if err != nil || verified {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	d := m.Destination
-	database, table, _ := strings.Cut(d.Target, ".")
-	sql := "SELECT groupUniqArray(_source_path) AS paths FROM `" + database + "`.`" + table +
-		"` WHERE _ingest_batch_id = " + literal(id) + " FORMAT JSONEachRow"
-	settings := url.Values{
-		"max_threads": {"1"}, "max_execution_time": {"30"},
-		"max_memory_usage": {strconv.FormatInt(d.InsertSettings.MaxMemoryUsage, 10)},
-	}
-	if d.ExpectedEngine == "Distributed" {
-		settings.Set("skip_unavailable_shards", "0")
-		settings.Set("optimize_skip_unused_shards", "0")
-	}
-	prefix := d.SourceBucket + "/" + m.Prefix
-	expected := make(map[string]struct{}, len(names))
-	limit := int64(128)
-	// ClickHouse JSON can escape forward slashes in the GCS object path.
-	escapedPrefixLength := len(prefix) + strings.Count(prefix, "/")
-	for _, name := range names {
-		expected[prefix+name] = struct{}{}
-		limit += int64(escapedPrefixLength + len(name) + 3)
-	}
-	actual, err := c.queryWithLimit(ctx, d, id+"-verify", sql, settings, limit)
-	if err != nil {
-		return err
-	}
-	var coverage struct{ Paths []string }
-	if err := json.Unmarshal([]byte(actual), &coverage); err != nil || coverage.Paths == nil {
-		return fmt.Errorf("invalid ClickHouse source coverage response for batch %s", id)
-	}
-	for _, loaded := range coverage.Paths {
-		if _, ok := expected[loaded]; !ok {
-			return fmt.Errorf("unexpected ClickHouse source %q in batch %s", loaded, id)
-		}
-		delete(expected, loaded)
-	}
-	if len(expected) > 0 {
-		missing := make([]Object, 0, len(expected))
-		for source := range expected {
-			object, ok := sources["gs://"+source]
-			if !ok || object.Generation <= 0 {
-				return fmt.Errorf("missing frozen GCS generation for source %q in batch %s", source, id)
-			}
-			missing = append(missing, object)
-		}
-		if err := confirmEmptyParquet(ctx, missing); err != nil {
-			return fmt.Errorf("ClickHouse source coverage could not be confirmed for batch %s: %w", id, err)
-		}
-	}
-	_, err = create(ctx, fs, key+".verified", []byte(id))
-	return err
 }

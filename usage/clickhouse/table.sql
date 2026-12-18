@@ -7,7 +7,7 @@ CREATE TABLE ingest.events_local
     account_id UInt64,
     _ingest_batch_id String,
     _source_path String,
-    INDEX ingest_batch_idx _ingest_batch_id TYPE bloom_filter GRANULARITY 1
+    INDEX ingest_batch_idx _ingest_batch_id TYPE bloom_filter(0.0001) GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(event_time)

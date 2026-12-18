@@ -201,10 +201,16 @@ func (c *Client) queryWithLimit(ctx context.Context, d Destination, id, query st
 	req.Header.Set("Content-Type", "text/plain")
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("ClickHouse query %s: %w", id, ctx.Err())
+		}
 		return "", fmt.Errorf("ClickHouse transport failed, inspect query %s", id)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil && ctx.Err() != nil {
+		return "", fmt.Errorf("read ClickHouse response for query %s: %w", id, ctx.Err())
+	}
 	if err != nil || int64(len(body)) > limit {
 		return "", fmt.Errorf("incomplete ClickHouse acknowledgement for query %s", id)
 	}

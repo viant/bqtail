@@ -100,7 +100,20 @@ Under `AsyncTaskURL/clickhouse-state/<window>/`, `manifest.json` records the pin
 | --- | --- |
 | `.submitted` | A BqTail invocation acquired the right to send this INSERT. |
 | `.written` | ClickHouse acknowledged the INSERT and BqTail checkpointed it. |
-| `.verified` | The later verification invocation confirmed exact source-path coverage. |
+| `.verified` | BqTail checked the chunk's paths and confirmed zero rows in any missing files using the frozen GCS generations. |
+
+Verification lists the directory's checkpoint objects once, then queries up to 128 pending INSERT IDs together with a 4 MiB estimated response budget. A larger individual chunk runs alone. BqTail groups paths by `_ingest_batch_id` and checkpoints each chunk independently. It logs the query ID, chunk count, rows read, bytes read and elapsed time. A retry skips durable verification checkpoints.
+
+For large MergeTree tables, check the batch-ID index on each backing table. The [example schema](table.sql) uses a low Bloom filter false-positive rate because an `IN` list gives each unrelated granule multiple chances to match. Existing tables need their own index coverage, including older parts. Use representative IDs from the markers and compare selected granules against total granules on a backing table.
+
+```sql
+EXPLAIN indexes = 1
+SELECT _ingest_batch_id, groupUniqArray(_source_path)
+FROM ingest.events_local
+WHERE _ingest_batch_id IN ('bqtail-<first ID>', 'bqtail-<second ID>')
+GROUP BY _ingest_batch_id
+SETTINGS use_query_condition_cache = 0, use_skip_indexes_on_data_read = 0;
+```
 
 An INSERT can have reached ClickHouse even when only `.submitted` exists. Inspect ClickHouse query logs using the ID in the marker and confirm the original query is terminal before repair. Compare the manifest against the configured `Dest.ClickHouse.Target` using the same ID. For the distributed example, query `ingest.events` so the check covers all shards. For the local example, use `ingest.events_local`.
 
