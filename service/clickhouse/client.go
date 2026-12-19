@@ -156,9 +156,6 @@ func (c *Client) insertAttempt(ctx context.Context, d Destination, bucket, prefi
 	}
 	if d.BackgroundInsert {
 		settings.Set("run_query_in_background", "1")
-		if d.Workload != "" {
-			settings.Set("workload", d.Workload)
-		}
 	}
 	reply, err := c.query(ctx, d, queryID, insertSQL(d, bucket, prefix, id, names), settings)
 	if err != nil {

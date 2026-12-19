@@ -242,7 +242,7 @@ MaxConcurrentClickHouse: 32
 ClickHouseRepublishInSec: 60
 ```
 
-Choose the concurrency limit based on available memory. Leave Workload unset.
+Choose the concurrency limit based on available memory.
 BqDispatch reserves capacity in storage and prioritizes older windows.
 The default per-pass cap is 8. Pending windows can still check completion
 with zero new submissions. The default republish interval is 60 seconds
@@ -270,11 +270,6 @@ Never replay by deleting a claim.
 An eligible frozen flow can adopt BackgroundInsert from its live rule.
 Its source files, chunk boundaries, schema and destination stay frozen.
 Legacy submissions use the original batch ID for query log lookup.
-
-For a held chunk, inspect with `go run ./cmd/chreconcile -chunk gs://.../destination/0/000000`
-using the local clickhouse-client configuration. Adding `-apply` deletes the
-batch from the shards and allows a new attempt. Check the cluster, batch
-and retained source files before authorizing this destructive operation.
 
 Validate query log counters on the intended topology before rollout.
 Some local Distributed writes double count written rows. A saturated

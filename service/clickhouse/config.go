@@ -30,22 +30,22 @@ type Auth struct {
 }
 
 type Destination struct {
-	MaxChunksPerPass int    `json:",omitempty"`
-	BackgroundInsert bool   `json:",omitempty"`
-	Workload         string `json:",omitempty"`
-	Auth             *Auth  `json:",omitempty"`
-	IngestionMode    string
-	Cluster          string
-	Endpoint         string
-	Target           string
-	ExpectedEngine   string `yaml:"expected_engine"`
-	GCSCollection    string `yaml:"gcs_collection"`
-	GCSReadView      string `yaml:"gcs_read_view"`
-	SourceBucket     string
-	ImmutableNames   bool `yaml:"immutable_names"`
-	Columns          []Column
-	Batch            Limits
-	InsertSettings   Settings `yaml:"insert_settings"`
+	MaxChunksPerPass int  `json:",omitempty"`
+	BackgroundInsert bool `json:",omitempty"`
+
+	Auth           *Auth `json:",omitempty"`
+	IngestionMode  string
+	Cluster        string
+	Endpoint       string
+	Target         string
+	ExpectedEngine string `yaml:"expected_engine"`
+	GCSCollection  string `yaml:"gcs_collection"`
+	GCSReadView    string `yaml:"gcs_read_view"`
+	SourceBucket   string
+	ImmutableNames bool `yaml:"immutable_names"`
+	Columns        []Column
+	Batch          Limits
+	InsertSettings Settings `yaml:"insert_settings"`
 }
 
 type Limits struct {
@@ -82,9 +82,6 @@ func (d Destination) ValidateConfig() error {
 	}
 	if d.BackgroundInsert && (d.IngestionMode != "distributed_read" || d.GCSReadView != "") {
 		return fmt.Errorf("BackgroundInsert requires distributed_read with a direct s3Cluster source")
-	}
-	if d.Workload != "" && (!d.BackgroundInsert || !identifier.MatchString(d.Workload)) {
-		return fmt.Errorf("Workload requires BackgroundInsert and a valid workload identifier")
 	}
 	endpoint, err := url.Parse(d.Endpoint)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil ||

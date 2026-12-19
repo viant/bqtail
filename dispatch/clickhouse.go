@@ -135,10 +135,9 @@ func (s *service) inventory(ctx context.Context, r *release, reserved shared.Chu
 					r.ready = append(r.ready, next)
 					continue
 				}
-				// A rejected or manually cleaned attempt is terminal. Only the
-				// next immutable marker can consume a new grant.
-				retry := markers[fmt.Sprintf("%s.recovered-%d", key, n)]
-				if outcome := fmt.Sprintf("%s.attempt-%d.json", key, n); markers[outcome] && !retry {
+				// Only a recorded pre-start rejection can release a retry.
+				retry := false
+				if outcome := fmt.Sprintf("%s.attempt-%d.json", key, n); markers[outcome] {
 					raw, e := s.fs.DownloadWithURL(ctx, outcome)
 					if e != nil {
 						return e

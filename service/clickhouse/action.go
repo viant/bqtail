@@ -45,7 +45,7 @@ func (c *Client) Append(ctx context.Context, fs afs.Service, stateURL string, d 
 	}
 	d.Target = target
 	// Background execution applies to file loads only.
-	d.BackgroundInsert, d.Workload = false, ""
+	d.BackgroundInsert = false
 	// SELECT reads the workflow relation independently of the ingestion read mode.
 	d.IngestionMode, d.Cluster = "coordinator_read", ""
 	d, err = c.Resolve(ctx, d, id)

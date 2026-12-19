@@ -111,12 +111,6 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 			} else if json.Unmarshal(data, &b.attempt) != nil || b.Number != n || b.QueryID != fmt.Sprintf("%s-%d", id, n) || b.Submitted.IsZero() {
 				return fmt.Errorf("invalid submission for %s", id)
 			}
-			if markers[fmt.Sprintf("%s.recovered-%d", key, n)] {
-				// Legacy IDs resolve as attempt zero but occupy the first marker.
-				b.Number = n
-				ready = append(ready, b)
-				continue
-			}
 			active = append(active, b)
 		}
 	}
