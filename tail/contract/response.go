@@ -7,10 +7,12 @@ import (
 	"github.com/viant/bqtail/tail/status"
 )
 
-//Response represents a response
+// Response represents a response
 type Response struct {
 	base.Response
 	status.URIs
+	KeepBatchTrigger bool `json:"-"`
+
 	RuleCount       int
 	Destination     string `json:",omitempty"`
 	IsDataFile      bool   `json:",omitempty"`
@@ -35,7 +37,7 @@ type Response struct {
 	DownloadError   string         `json:",omitempty"`
 }
 
-//NewResponse creates a new response
+// NewResponse creates a new response
 func NewResponse(eventID string) *Response {
 	return &Response{
 		Response: *base.NewResponse(eventID),

@@ -30,6 +30,9 @@ type Auth struct {
 }
 
 type Destination struct {
+	MaxChunksPerPass int  `json:",omitempty"`
+	BackgroundInsert bool `json:",omitempty"`
+
 	Auth           *Auth `json:",omitempty"`
 	IngestionMode  string
 	Cluster        string
@@ -74,6 +77,12 @@ func (d Destination) clusterRead() bool {
 
 // ValidateConfig checks a candidate before engine and cluster discovery.
 func (d Destination) ValidateConfig() error {
+	if d.MaxChunksPerPass < 0 {
+		return fmt.Errorf("negative MaxChunksPerPass")
+	}
+	if d.BackgroundInsert && (d.IngestionMode != "distributed_read" || d.GCSReadView != "") {
+		return fmt.Errorf("BackgroundInsert requires distributed_read with a direct s3Cluster source")
+	}
 	endpoint, err := url.Parse(d.Endpoint)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil ||
 		endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") {

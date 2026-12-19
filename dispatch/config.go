@@ -14,16 +14,18 @@ import (
 	"strings"
 )
 
-//Config represents dispatchBqEvents config
+// Config represents dispatchBqEvents config
 type Config struct {
 	base.Config
 	config.Ruleset
-	TimeToLiveInMin   int
-	MaxConcurrentSQL  int
-	MaxConcurrentLoad int
+	TimeToLiveInMin          int
+	MaxConcurrentSQL         int
+	MaxConcurrentLoad        int
+	MaxConcurrentClickHouse  int
+	ClickHouseRepublishInSec int
 }
 
-//TimeToLive returns time to live
+// TimeToLive returns time to live
 func (c *Config) TimeToLive() time.Duration {
 	if c.TimeToLiveInMin == 0 {
 		c.TimeToLiveInMin = 1
@@ -31,7 +33,7 @@ func (c *Config) TimeToLive() time.Duration {
 	return time.Minute*time.Duration(c.TimeToLiveInMin) - (5 * time.Second)
 }
 
-//Init initialises config
+// Init initialises config
 func (c *Config) Init(ctx context.Context, fs afs.Service) error {
 	err := c.Config.Init(ctx)
 	if err != nil {
@@ -43,13 +45,13 @@ func (c *Config) Init(ctx context.Context, fs afs.Service) error {
 	return c.Ruleset.Init(ctx, fs, c.ProjectID)
 }
 
-//ReloadIfNeeded reloads rules if needed
+// ReloadIfNeeded reloads rules if needed
 func (c *Config) ReloadIfNeeded(ctx context.Context, fs afs.Service) error {
 	_, err := c.Ruleset.ReloadIfNeeded(ctx, fs)
 	return err
 }
 
-//NewConfigFromEnv creates config from env
+// NewConfigFromEnv creates config from env
 func NewConfigFromEnv(ctx context.Context, key string) (*Config, error) {
 	if key == "" {
 		return nil, errors.New("os env cfg key was empty")
@@ -70,7 +72,7 @@ func NewConfigFromEnv(ctx context.Context, key string) (*Config, error) {
 	return cfg, err
 }
 
-//NewConfigFromURL creates new config from URL
+// NewConfigFromURL creates new config from URL
 func NewConfigFromURL(ctx context.Context, URL string) (*Config, error) {
 	storageService := afs.New()
 	data, err := storageService.DownloadWithURL(ctx, URL)
@@ -89,7 +91,7 @@ func NewConfigFromURL(ctx context.Context, URL string) (*Config, error) {
 	return cfg, err
 }
 
-//NewConfig creates a new config from env (json or URL)
+// NewConfig creates a new config from env (json or URL)
 func NewConfig(ctx context.Context, key string) (*Config, error) {
 	if key == "" {
 		return nil, fmt.Errorf("config key was empty")

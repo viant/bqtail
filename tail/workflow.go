@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -200,6 +201,11 @@ func (s *service) startWorkflow(ctx context.Context, r *config.Rule, p *stage.Pr
 		}
 	}
 
+	if d := f.Rule.ClickHouseDestination(); d != nil && d.BackgroundInsert {
+		if err = s.registerBackground(ctx, &f, *d, state+"/destination"); err != nil {
+			return err
+		}
+	}
 	trigger := workflowTrigger{1, state}
 	if w == nil {
 		// A single-file event has no intake window to resume after it claims the source.
@@ -369,7 +375,9 @@ func (s *service) runWorkflow(ctx context.Context, trigger workflowTrigger) erro
 				outcomes[i] = "failure"
 				continue
 			}
-			pending = e
+			if pending == nil || !errors.Is(e, clickhouse.ErrPending) {
+				pending = e
+			}
 			complete = false
 			continue
 		}
@@ -739,11 +747,7 @@ func (s *service) runWorkflowNode(ctx context.Context, f *clickHouseWorkflow, in
 	}
 }
 
-func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkflow, d clickhouse.Destination, state string) (workflowLoadResult, error) {
-	var result workflowLoadResult
-	if err := d.ValidateConfig(); err != nil {
-		return result, workflowValidation(err)
-	}
+func workflowInputs(f *clickHouseWorkflow, d clickhouse.Destination) [][]clickhouse.Object {
 	groups := map[string][]clickhouse.Object{}
 	for _, source := range f.Sources {
 		if url.Host(source.URL) != d.SourceBucket {
@@ -752,10 +756,85 @@ func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkf
 		dir := source.URL[:strings.LastIndex(source.URL, "/")+1]
 		groups[dir] = append(groups[dir], clickhouse.Object{URL: source.URL, Bytes: source.Bytes, Generation: source.Generation})
 	}
-	if len(groups) == 0 {
+	var dirs []string
+	for dir := range groups {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	inputs := make([][]clickhouse.Object, len(dirs))
+	for i, dir := range dirs {
+		inputs[i] = groups[dir]
+	}
+	return inputs
+}
+
+func (s *service) registerBackground(ctx context.Context, f *clickHouseWorkflow, d clickhouse.Destination, state string) error {
+	counts, err := clickhouse.ChunkCounts(d, workflowInputs(f, d))
+	if err != nil {
+		return err
+	}
+	if len(counts) == 0 {
+		return nil
+	}
+	return s.workflowCreate(ctx, f.StateURL+"/background/"+path.Base(state)+".json", shared.BackgroundLoad{Counts: counts, MaxChunksPerPass: d.MaxChunksPerPass})
+}
+
+// Consult only cached rules. Synchronous continuations must not depend on
+// a rule refresh or a background descriptor lookup.
+func (s *service) backgroundMode(ctx context.Context, f *clickHouseWorkflow, d clickhouse.Destination, state string) (bool, error) {
+	if !d.BackgroundInsert {
+		for _, rule := range s.config.Rules {
+			if rule.Identity() != f.Rule.Identity() || rule.Disabled {
+				continue
+			}
+			live := rule.ClickHouseDestination()
+			if state != f.StateURL+"/destination" {
+				// Match a clickhouse.load by its frozen action position, never copy
+				// a destination rule's execution mode onto an unrelated action.
+				live = nil
+				var nodes []workflowNode
+				flattenWorkflow(rule.OnSuccess, -1, false, &nodes)
+				flattenWorkflow(rule.OnFailure, -1, true, &nodes)
+				for i, node := range nodes {
+					if node.Action.Action == shared.ActionClickHouseLoad && state == fmt.Sprintf("%s/node-%03d.load", f.StateURL, i) {
+						live = &clickhouse.Destination{}
+						if err := toolbox.DefaultConverter.AssignConverted(live, node.Action.Request["ClickHouse"]); err != nil {
+							return false, err
+						}
+						break
+					}
+				}
+			}
+			if live != nil && live.BackgroundInsert {
+				d.BackgroundInsert = true
+				d.MaxChunksPerPass = live.MaxChunksPerPass
+			}
+			break
+		}
+	}
+	if !d.BackgroundInsert {
+		return false, nil
+	}
+	registered, err := s.workflowExists(ctx, f.StateURL+"/background/"+path.Base(state)+".json")
+	if err != nil || registered {
+		return registered, err
+	}
+	if err = d.Validate(); err != nil {
+		return false, err
+	}
+	return true, s.registerBackground(ctx, f, d, state)
+}
+
+func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkflow, d clickhouse.Destination, state string) (workflowLoadResult, error) {
+	var result workflowLoadResult
+	if err := d.ValidateConfig(); err != nil {
+		return result, workflowValidation(err)
+	}
+	inputs := workflowInputs(f, d)
+	if len(inputs) == 0 {
 		return workflowLoadResult{Destination: d, NotApplicable: true}, nil
 	}
-	for _, objects := range groups {
+	for _, objects := range inputs {
 		if err := clickhouse.ValidateObjects(d, objects[0].URL, objects); err != nil {
 			return result, workflowValidation(err)
 		}
@@ -784,20 +863,50 @@ func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkf
 			return result, err
 		}
 	}
-	dirs := make([]string, 0, len(groups))
-	for dir := range groups {
-		dirs = append(dirs, dir)
+	background, err := s.backgroundMode(ctx, f, d, state)
+	if err != nil {
+		return result, err
 	}
-	sort.Strings(dirs)
-	relations := make([]string, 0, len(dirs))
-	for i, dir := range dirs {
-		stateURL := state + "/" + strconv.Itoa(i)
-		objects := groups[dir]
-		if err = client.Process(ctx, s.fs, stateURL, objects[0].URL, d, func() ([]clickhouse.Object, error) { return objects, nil }); err != nil {
+	if background {
+		d.BackgroundInsert = true
+		var grant shared.ChunkGrant
+		trigger := url.Join("gs://"+s.config.TriggerBucket, s.config.BatchPrefix, path.Base(f.WindowURL))
+		raw, e := s.fs.DownloadWithURL(ctx, trigger)
+		if e != nil && !base.IsNotFoundError(e) {
+			return result, e
+		}
+		if len(raw) > 0 && string(raw) != "." {
+			if err = json.Unmarshal(raw, &grant); err != nil {
+				return result, err
+			}
+			// Only BqDispatch's generation-fenced state authorizes a submission.
+			// A stale or forged trigger alone must never increase the budget.
+			if len(grant) > 0 {
+				var reserved shared.ChunkGrant
+				if err = s.workflowRead(ctx, url.Join(s.config.AsyncTaskURL, "clickhouse-state", "budget.json"), &reserved); err != nil {
+					return result, err
+				}
+				for marker := range grant {
+					if !reserved[marker] {
+						delete(grant, marker)
+					}
+				}
+			}
+		}
+		if err = client.Advance(ctx, s.fs, state, d, inputs, grant); err != nil {
 			return result, err
 		}
-		if err = client.Verify(ctx, s.fs, stateURL, objects...); err != nil {
-			return result, err
+	}
+	relations := make([]string, 0, len(inputs))
+	for i, objects := range inputs {
+		stateURL := state + "/" + strconv.Itoa(i)
+		if !d.BackgroundInsert {
+			if err = client.Process(ctx, s.fs, stateURL, objects[0].URL, d, func() ([]clickhouse.Object, error) { return objects, nil }); err != nil {
+				return result, err
+			}
+			if err = client.Verify(ctx, s.fs, stateURL, objects...); err != nil {
+				return result, err
+			}
 		}
 		relation, err := client.Relation(ctx, s.fs, stateURL)
 		if err != nil {

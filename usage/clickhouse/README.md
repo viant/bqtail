@@ -221,3 +221,82 @@ Both cluster modes require a Distributed target whose cluster matches `Cluster`.
 For `distributed_read` with `GCSReadView`, supply a parameterized view that accepts `prefix`, `selector`, and `cluster`, uses `s3Cluster()`, and returns the configured columns plus `source_file`. The view owner must restrict source prefixes, filenames and permitted clusters. Deploy matching credentials to its reader nodes. Existing coordinator-read views keep the original two-parameter interface. The view must call `s3Cluster` with either the literal configured cluster or `{cluster:String}` as its first argument. Preflight checks that the execution plan uses only cluster reads. `shard_local` requires a direct source or named collection and rejects `GCSReadView`, because wrapping the source in a view prevents ClickHouse’s local-write optimization.
 
 Cluster readers also need external-source privileges under the identity used for secondary queries. A source view's definer rights on the coordinator can be insufficient on remote readers. The pilot cluster's secondary reads also required `CREATE TEMPORARY TABLE`; check the loader's effective privileges for the target cluster and version. Verify a real multi-node read as the loader identity before activation. On clusters with legacy source grants, READ can expand to the legacy S3 privilege, which includes WRITE. Review the server's source-grant configuration and effective permissions before granting it.
+
+## Experimental background file loads (disabled by default)
+
+For an existing distributed_read rule with a direct s3Cluster source, the
+following fields go under Dest.ClickHouse or a clickhouse.load action’s
+Request.ClickHouse. Keep root Async enabled.
+
+```yaml
+IngestionMode: distributed_read
+BackgroundInsert: true
+MaxChunksPerPass: 8
+```
+
+Enable BqDispatch first. MaxConcurrentClickHouse defaults to 0, which
+disables budget allocation. Example dispatcher settings (separate from the rule)
+
+```yaml
+MaxConcurrentClickHouse: 32
+ClickHouseRepublishInSec: 60
+```
+
+Choose the concurrency limit based on available memory.
+BqDispatch reserves capacity in storage and prioritizes older windows.
+The default per-pass cap is 8. Pending windows can still check completion
+with zero new submissions. The default republish interval is 60 seconds
+for pending background work, subject to dispatcher scheduling.
+
+Each invocation submits granted chunks in parallel and returns without
+polling for completion. A submission has a 10 s HTTP timeout. A successful
+submission leaves the workflow pending. The trigger can complete while the
+durable window remains for BqDispatch. On subsequent passes BqTail checks
+system.processes and system.query_log across replicas, up to 128 attempts
+per request. Grant access to those tables and clusterAllReplicas before use.
+Only QueryFinish with matching read/written rows and the expected file counter
+allows completion. These aggregate counters do not establish per-file identity.
+No target scans or footer reads run on this path. clickhouse.query actions
+retain foreground execution.
+
+The batch ID stays stable. The first .submitted marker and subsequent
+.submitted-N markers are immutable claims. Query IDs end in -N. An
+.attempt-N.json records the decision. Only a confirmed ExceptionBeforeStart
+with code 201 or 202 and no coordinator or shard writes allows automatic retry of an unacknowledged chunk. Transport
+errors stay pending. Execution exceptions, persistent mismatches and
+missing evidence after ten minutes require reconciliation. Keep sources
+and markers, inspect all shards by batch ID and query ID before recovery.
+Never replay by deleting a claim.
+An eligible frozen flow can adopt BackgroundInsert from its live rule.
+Its source files, chunk boundaries, schema and destination stay frozen.
+A bare .submitted claim is attempt 1. Its query ID is the original batch
+ID. A retry needs a new grant for .submitted-2 and uses the ID ending in -2.
+
+### Manually releasing one held chunk
+
+Only an operator with write access to the workflow state should authorize
+replay. A recovery marker is an assertion that cleanup is complete. BqTail
+does not inspect the destination table to verify it.
+
+1. Keep the chunk's `.failed` marker in place. Identify the latest immutable
+   claim N and its batch ID. Check the frozen manifest and confirm that every
+   original source file is still available and unchanged.
+2. Confirm that all attempts have stopped on every replica using
+   `system.processes` and that no queued writes can arrive later. Inspect
+   rows by `_ingest_batch_id` on every replica. Stop if any node is
+   unreachable or the outcome is uncertain.
+3. If partial rows need removal, check dependent views and downstream
+   effects first. For a replicated MergeTree target, run a
+   [lightweight delete](https://clickhouse.com/docs/reference/statements/delete)
+   once per shard against its local table, for example
+   `DELETE FROM db.local_events WHERE _ingest_batch_id = '<batch-id>'`.
+   Confirm zero matching rows on every replica and check for running writes
+   again. Never authorize replay of a complete batch with rows still present.
+4. Recheck that the latest claim is unchanged. Create `<chunk>.recovered-N`
+   beside it, then remove only the original `<chunk>.failed` using its GCS
+   generation precondition. Keep all submissions and attempt records.
+   BqDispatch must grant attempt N+1 before another INSERT can run.
+
+Validate query log counters on the intended topology before rollout.
+Some local Distributed writes double count written rows. A saturated
+ClickHouse workload can also delay admission beyond the HTTP timeout.

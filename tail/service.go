@@ -20,6 +20,7 @@ import (
 	"github.com/viant/bqtail/schema"
 	sbatch "github.com/viant/bqtail/service/batch"
 	"github.com/viant/bqtail/service/bq"
+	"github.com/viant/bqtail/service/clickhouse"
 	"github.com/viant/bqtail/service/http"
 	"github.com/viant/bqtail/service/pubsub"
 	"github.com/viant/bqtail/service/secret"
@@ -191,7 +192,7 @@ func (s *service) OnDone(ctx context.Context, request *contract.Request, respons
 		}
 		return
 	}
-	if response.IsDataFile {
+	if response.IsDataFile || response.KeepBatchTrigger {
 		return
 	}
 	if e := s.fs.Delete(ctx, request.SourceURL, option.NewObjectKind(true)); e != nil && response.NotFoundError == "" {
@@ -557,7 +558,10 @@ func (s *service) runPostLoadActions(ctx context.Context, request *contract.Requ
 func (s *service) runBatch(ctx context.Context, request *contract.Request, response *contract.Response) error {
 	if isClickHouseTrigger(request.SourceURL) {
 		response.Retriable = true
-		if err := s.runClickHouseBatch(ctx, request.SourceURL); err != nil {
+		if err := s.runClickHouseBatch(ctx, request.SourceURL); errors.Is(err, clickhouse.ErrPending) {
+			// Keep the timestamp used by BqDispatch, while acknowledging this event.
+			response.KeepBatchTrigger = true
+		} else if err != nil {
 			return err
 		}
 		response.Retriable = false
