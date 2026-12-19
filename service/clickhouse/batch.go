@@ -139,6 +139,9 @@ func (c *Client) Process(ctx context.Context, fs afs.Service, stateURL, source s
 	if err := m.validate(); err != nil {
 		return err
 	}
+	if d.BackgroundInsert {
+		return fmt.Errorf("background manifest requires Advance")
+	}
 	engineChecked := false
 	for i, chunk := range m.Batches {
 		key, id := chunkKey(stateURL, i)

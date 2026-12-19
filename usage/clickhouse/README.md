@@ -221,3 +221,43 @@ Both cluster modes require a Distributed target whose cluster matches `Cluster`.
 For `distributed_read` with `GCSReadView`, supply a parameterized view that accepts `prefix`, `selector`, and `cluster`, uses `s3Cluster()`, and returns the configured columns plus `source_file`. The view owner must restrict source prefixes, filenames and permitted clusters. Deploy matching credentials to its reader nodes. Existing coordinator-read views keep the original two-parameter interface. The view must call `s3Cluster` with either the literal configured cluster or `{cluster:String}` as its first argument. Preflight checks that the execution plan uses only cluster reads. `shard_local` requires a direct source or named collection and rejects `GCSReadView`, because wrapping the source in a view prevents ClickHouse’s local-write optimization.
 
 Cluster readers also need external-source privileges under the identity used for secondary queries. A source view's definer rights on the coordinator can be insufficient on remote readers. The pilot cluster's secondary reads also required `CREATE TEMPORARY TABLE`; check the loader's effective privileges for the target cluster and version. Verify a real multi-node read as the loader identity before activation. On clusters with legacy source grants, READ can expand to the legacy S3 privilege, which includes WRITE. Review the server's source-grant configuration and effective permissions before granting it.
+
+## Experimental background file loads (disabled by default)
+
+For an existing distributed_read rule with a direct s3Cluster source, the
+following fields go under Dest.ClickHouse or a clickhouse.load action’s
+Request.ClickHouse. Keep root Async enabled.
+
+```yaml
+IngestionMode: distributed_read
+BackgroundInsert: true
+Workload: bqtail_ingest  # optional ClickHouse workload, INSERT only
+```
+
+Each invocation sends eligible chunks in parallel, without an application
+queue or polling loop. A submission has a 10 s HTTP timeout. A successful
+submission leaves the workflow pending. The trigger can complete while the
+durable window remains for BqDispatch. On subsequent passes BqTail checks
+system.processes and system.query_log across replicas, up to 128 attempts
+per request. Grant access to those tables and clusterAllReplicas before use.
+Only QueryFinish with matching read/written rows and the expected file counter
+allows completion. These aggregate counters do not establish per-file identity.
+No target scans or footer reads run on this path. clickhouse.query actions
+retain foreground execution.
+
+The batch ID stays stable. The first .submitted marker and subsequent
+.submitted-N markers are immutable claims. Query IDs end in -N. An
+.attempt-N.json records the decision. Only a confirmed ExceptionBeforeStart
+for quota or concurrency rejection can create another attempt. Transport
+errors stay pending. Execution exceptions, persistent mismatches and
+missing evidence after ten minutes require reconciliation. Keep sources
+and markers, inspect all shards by batch ID and query ID before recovery.
+Never replay by deleting a claim. Existing frozen synchronous workflows
+continue their previous verification and recovery behavior.
+
+**Rollout blocked pending workload and counter validation.** On a local
+26.11.22.26 server with one workload slot, a second background HTTP POST
+waited about 3 s for admission. A Distributed INSERT from numbers(3) logged
+3 read and 6 written for 3 stored rows. Validate the actual s3Cluster topology
+and counter semantics before enabling. A saturated workload can exceed the
+submit timeout even though execution is detached after admission.

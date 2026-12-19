@@ -133,7 +133,15 @@ func (c *Client) targetCluster(ctx context.Context, d Destination, id, definitio
 }
 
 func (c *Client) insert(ctx context.Context, d Destination, bucket, prefix, id string, names []string) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(d.InsertSettings.MaxExecutionTime+30)*time.Second)
+	return c.insertAttempt(ctx, d, bucket, prefix, id, id, names)
+}
+
+func (c *Client) insertAttempt(ctx context.Context, d Destination, bucket, prefix, id, queryID string, names []string) error {
+	timeout := time.Duration(d.InsertSettings.MaxExecutionTime+30) * time.Second
+	if d.BackgroundInsert {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	settings := d.InsertSettings.params()
 	if d.ExpectedEngine == "Distributed" {
@@ -146,7 +154,13 @@ func (c *Client) insert(ctx context.Context, d Destination, bucket, prefix, id s
 		settings.Set("insert_distributed_one_random_shard", "0")
 		settings.Set("skip_unavailable_shards", "0")
 	}
-	reply, err := c.query(ctx, d, id, insertSQL(d, bucket, prefix, id, names), settings)
+	if d.BackgroundInsert {
+		settings.Set("run_query_in_background", "1")
+		if d.Workload != "" {
+			settings.Set("workload", d.Workload)
+		}
+	}
+	reply, err := c.query(ctx, d, queryID, insertSQL(d, bucket, prefix, id, names), settings)
 	if err != nil {
 		return err
 	}
@@ -165,7 +179,9 @@ func (c *Client) queryWithLimit(ctx context.Context, d Destination, id, query st
 		settings = make(url.Values)
 	}
 	settings.Set("query_id", id)
-	settings.Set("wait_end_of_query", "1")
+	if settings.Get("run_query_in_background") != "1" {
+		settings.Set("wait_end_of_query", "1")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(d.Endpoint, "/")+"/?"+settings.Encode(), strings.NewReader(query))
 	if err != nil {
 		return "", fmt.Errorf("invalid ClickHouse request")

@@ -290,7 +290,7 @@ func (s *service) runWorkflow(ctx context.Context, trigger workflowTrigger) erro
 				err = s.workflowCreate(ctx, f.StateURL+"/destination.json", chResult)
 				chDone = err == nil
 			}
-			if err != nil {
+			if err != nil && !errors.Is(err, clickhouse.ErrPending) {
 				if errors.Is(err, errWorkflowValidation) {
 					if e := s.workflowMark(ctx, &f, "ch.failure", err.Error()); e != nil {
 						return e
@@ -652,6 +652,9 @@ func (s *service) runWorkflowNode(ctx context.Context, f *clickHouseWorkflow, in
 			return false, false, err
 		}
 		result, err := s.loadWorkflowClickHouse(ctx, f, d, f.StateURL+"/"+key+".load")
+		if errors.Is(err, clickhouse.ErrPending) {
+			return false, false, nil
+		}
 		if err != nil {
 			return false, false, err
 		}
@@ -789,15 +792,26 @@ func (s *service) loadWorkflowClickHouse(ctx context.Context, f *clickHouseWorkf
 		dirs = append(dirs, dir)
 	}
 	sort.Strings(dirs)
+	if d.BackgroundInsert {
+		inputs := make([][]clickhouse.Object, len(dirs))
+		for i, dir := range dirs {
+			inputs[i] = groups[dir]
+		}
+		if err = client.Advance(ctx, s.fs, state, d, inputs); err != nil {
+			return result, err
+		}
+	}
 	relations := make([]string, 0, len(dirs))
 	for i, dir := range dirs {
 		stateURL := state + "/" + strconv.Itoa(i)
-		objects := groups[dir]
-		if err = client.Process(ctx, s.fs, stateURL, objects[0].URL, d, func() ([]clickhouse.Object, error) { return objects, nil }); err != nil {
-			return result, err
-		}
-		if err = client.Verify(ctx, s.fs, stateURL, objects...); err != nil {
-			return result, err
+		if !d.BackgroundInsert {
+			objects := groups[dir]
+			if err = client.Process(ctx, s.fs, stateURL, objects[0].URL, d, func() ([]clickhouse.Object, error) { return objects, nil }); err != nil {
+				return result, err
+			}
+			if err = client.Verify(ctx, s.fs, stateURL, objects...); err != nil {
+				return result, err
+			}
 		}
 		relation, err := client.Relation(ctx, s.fs, stateURL)
 		if err != nil {
