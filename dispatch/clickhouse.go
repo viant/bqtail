@@ -135,9 +135,9 @@ func (s *service) inventory(ctx context.Context, r *release, reserved shared.Chu
 					r.ready = append(r.ready, next)
 					continue
 				}
-				// Only a recorded pre-start rejection can release a retry.
-				retry := false
-				if outcome := fmt.Sprintf("%s.attempt-%d.json", key, n); markers[outcome] {
+				// An operator can clear a held attempt after reconciling its rows.
+				retry := n > 0 && markers[shared.Recovered(key, n)]
+				if outcome := fmt.Sprintf("%s.attempt-%d.json", key, n); markers[outcome] && !retry {
 					raw, e := s.fs.DownloadWithURL(ctx, outcome)
 					if e != nil {
 						return e
@@ -235,10 +235,23 @@ func (s *service) dispatchBackground(ctx context.Context, items []storage.Object
 	for _, item := range items {
 		flows[strings.TrimSuffix(strings.TrimPrefix(item.Name(), shared.ClickHouseWindowPrefix), "_0.win")] = true
 	}
+	done := map[string]bool{}
 	for marker := range reserved {
 		rel := strings.TrimPrefix(marker, strings.TrimSuffix(s.config.AsyncTaskURL, "/")+"/clickhouse-state/")
 		flow, _, _ := strings.Cut(rel, "/")
 		if flows[flow] {
+			continue
+		}
+		// Validation can end a flow before it consumes any grants.
+		if _, checked := done[flow]; !checked {
+			ok, e := s.fs.Exists(ctx, url.Join(s.config.AsyncTaskURL, "clickhouse-state", flow, "done"), option.NewObjectKind(true))
+			if e != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", flow, e))
+			}
+			done[flow] = ok && e == nil
+		}
+		if done[flow] {
+			delete(reserved, marker)
 			continue
 		}
 		key, _, _ := strings.Cut(marker, ".submitted")

@@ -139,6 +139,18 @@ func TestChunkGrants(t *testing.T) {
 	items = items[:1]
 	require.NoError(t, cycle())
 	require.Len(t, read(0), 2)
+	// A held attempt must be explicitly cleared before granting its successor.
+	key := dirs[0] + "000000"
+	put(key+".submitted", "id")
+	put(key+".attempt-1.json", `{"Outcome":"possible partial write"}`)
+	put(key+".failed", "held")
+	put(key+".recovered-1", "cleared")
+	require.NoError(t, cycle())
+	require.False(t, read(0)[key+".submitted-2"])
+	require.NoError(t, fs.Delete(ctx, key+".failed"))
+	put(dirs[0]+"000002.verified", "yes")
+	require.NoError(t, cycle())
+	require.True(t, read(0)[key+".submitted-2"])
 	cfg.ClickHouseRepublishInSec = 15
 	s := &service{config: cfg}
 	require.Equal(t, 15*time.Second, s.interval(true))
@@ -177,6 +189,22 @@ func TestBackgroundExplicitBudget(t *testing.T) {
 		total += len(g)
 	}
 	require.Equal(t, 32, total)
+	// Removing the oldest window alone is insufficient. A terminal flow
+	// marker releases all eight unused grants after a dispatcher restart.
+	fs.age = time.Minute
+	windows = windows[:4]
+	cycle := func() shared.ChunkGrant {
+		require.NoError(t, (&service{config: cfg, fs: fs}).dispatchClickHouse(ctx, windows))
+		raw, err := fs.DownloadWithURL(ctx, "mem://localhost/triggers/"+t.Name()+"/"+windows[0].Name())
+		require.NoError(t, err)
+		var grants shared.ChunkGrant
+		require.NoError(t, json.Unmarshal(raw, &grants))
+		return grants
+	}
+	require.Empty(t, cycle())
+	require.NoError(t, fs.Upload(ctx, cfg.AsyncTaskURL+"/clickhouse-state/flow-a/done", 0644, strings.NewReader("validation failed")))
+	require.Len(t, cycle(), 8)
+	require.Len(t, cycle(), 8)
 }
 
 type isolatedStore struct {

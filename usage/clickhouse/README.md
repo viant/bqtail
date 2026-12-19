@@ -262,14 +262,40 @@ retain foreground execution.
 The batch ID stays stable. The first .submitted marker and subsequent
 .submitted-N markers are immutable claims. Query IDs end in -N. An
 .attempt-N.json records the decision. Only a confirmed ExceptionBeforeStart
-for quota or concurrency rejection can create another attempt. Transport
+with code 201 or 202 and no coordinator or shard writes allows automatic retry of an unacknowledged chunk. Transport
 errors stay pending. Execution exceptions, persistent mismatches and
 missing evidence after ten minutes require reconciliation. Keep sources
 and markers, inspect all shards by batch ID and query ID before recovery.
 Never replay by deleting a claim.
 An eligible frozen flow can adopt BackgroundInsert from its live rule.
 Its source files, chunk boundaries, schema and destination stay frozen.
-Legacy submissions use the original batch ID for query log lookup.
+A bare .submitted claim is attempt 1. Its query ID is the original batch
+ID. A retry needs a new grant for .submitted-2 and uses the ID ending in -2.
+
+### Manually releasing one held chunk
+
+Only an operator with write access to the workflow state should authorize
+replay. A recovery marker is an assertion that cleanup is complete. BqTail
+does not inspect the destination table to verify it.
+
+1. Keep the chunk's `.failed` marker in place. Identify the latest immutable
+   claim N and its batch ID. Check the frozen manifest and confirm that every
+   original source file is still available and unchanged.
+2. Confirm that all attempts have stopped on every replica using
+   `system.processes` and that no queued writes can arrive later. Inspect
+   rows by `_ingest_batch_id` on every replica. Stop if any node is
+   unreachable or the outcome is uncertain.
+3. If partial rows need removal, check dependent views and downstream
+   effects first. For a replicated MergeTree target, run a
+   [lightweight delete](https://clickhouse.com/docs/reference/statements/delete)
+   once per shard against its local table, for example
+   `DELETE FROM db.local_events WHERE _ingest_batch_id = '<batch-id>'`.
+   Confirm zero matching rows on every replica and check for running writes
+   again. Never authorize replay of a complete batch with rows still present.
+4. Recheck that the latest claim is unchanged. Create `<chunk>.recovered-N`
+   beside it, then remove only the original `<chunk>.failed` using its GCS
+   generation precondition. Keep all submissions and attempt records.
+   BqDispatch must grant attempt N+1 before another INSERT can run.
 
 Validate query log counters on the intended topology before rollout.
 Some local Distributed writes double count written rows. A saturated

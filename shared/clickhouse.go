@@ -17,3 +17,8 @@ func Submission(key string, n int) string {
 	}
 	return key + ".submitted-" + strconv.Itoa(n)
 }
+
+// Recovered authorizes a fresh claim only for the reconciled attempt.
+func Recovered(key string, n int) string {
+	return key + ".recovered-" + strconv.Itoa(n)
+}

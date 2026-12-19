@@ -107,9 +107,14 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 				return err
 			}
 			if string(data) == id && n == 1 {
-				b.attempt = attempt{QueryID: id}
+				// Legacy claims occupy slot one but used the bare batch ID.
+				b.attempt = attempt{Number: 1, QueryID: id}
 			} else if json.Unmarshal(data, &b.attempt) != nil || b.Number != n || b.QueryID != fmt.Sprintf("%s-%d", id, n) || b.Submitted.IsZero() {
 				return fmt.Errorf("invalid submission for %s", id)
+			}
+			if markers[shared.Recovered(key, n)] {
+				ready = append(ready, b)
+				continue
 			}
 			active = append(active, b)
 		}
@@ -168,7 +173,7 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 				}
 			case "retry":
 				if b.written || b.Number == 0 {
-					return fmt.Errorf("cannot replay acknowledged or legacy batch %s", b.id)
+					return fmt.Errorf("cannot replay acknowledged or unclaimed batch %s", b.id)
 				}
 				ready = append(ready, b)
 			default:
