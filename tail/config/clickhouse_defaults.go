@@ -20,7 +20,7 @@ func NormalizeClickHouseDestination(d *clickhouse.Destination, raw interface{}) 
 	if err != nil {
 		return err
 	}
-	allowed := map[string]bool{"auth": true, "ingestionmode": true, "cluster": true, "endpoint": true, "target": true, "expectedengine": true, "gcscollection": true, "gcsreadview": true, "sourcebucket": true, "immutablenames": true, "columns": true, "batch": true, "insertsettings": true}
+	allowed := map[string]bool{"backgroundinsert": true, "maxchunksperpass": true, "auth": true, "ingestionmode": true, "cluster": true, "endpoint": true, "target": true, "expectedengine": true, "gcscollection": true, "gcsreadview": true, "sourcebucket": true, "immutablenames": true, "columns": true, "batch": true, "insertsettings": true}
 	for key := range fields {
 		if !allowed[key] {
 			return fmt.Errorf("unsupported ClickHouse field %q", key)
