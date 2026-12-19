@@ -34,6 +34,19 @@ type chunk struct {
 	SourceBytes int64
 }
 
+// ChunkCounts uses the same deterministic boundaries as the frozen manifests.
+func ChunkCounts(d Destination, dirs [][]Object) ([]int, error) {
+	counts := make([]int, len(dirs))
+	for i, objects := range dirs {
+		m, err := freeze(d, objects[0].URL, objects)
+		if err != nil {
+			return nil, err
+		}
+		counts[i] = len(m.Batches)
+	}
+	return counts, nil
+}
+
 func freeze(d Destination, source string, objects []Object) (*manifest, error) {
 	dir, _, ok := strings.Cut(strings.TrimPrefix(source, "gs://"), "/")
 	if !ok || !strings.HasPrefix(source, "gs://") || dir != d.SourceBucket {

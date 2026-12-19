@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/viant/afs"
+	"github.com/viant/bqtail/shared"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -33,15 +34,12 @@ type backgroundChunk struct {
 }
 
 func (b backgroundChunk) marker(n int) string {
-	if n == 1 {
-		return b.key + ".submitted"
-	}
-	return fmt.Sprintf("%s.submitted-%d", b.key, n)
+	return shared.Submission(b.key, n)
 }
 
 // Advance runs one pass across the sorted workflow directories. Only submission
 // requests run concurrently. ClickHouse owns scheduling and execution.
-func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d Destination, dirs [][]Object) error {
+func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d Destination, dirs [][]Object, grant shared.ChunkGrant) error {
 	if err := d.Validate(); err != nil {
 		return err
 	}
@@ -63,6 +61,8 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 		if err = m.validate(); err != nil {
 			return err
 		}
+		m.Destination.BackgroundInsert = d.BackgroundInsert
+		m.Destination.MaxChunksPerPass = d.MaxChunksPerPass
 		if !reflect.DeepEqual(m.Destination, d) || len(m.Batches) == 0 {
 			return errors.New("background manifest destination changed")
 		}
@@ -90,7 +90,12 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 				b.Number++
 			}
 			if b.Number == 0 {
-				if b.written || markers[key+".verified"] {
+				if b.written {
+					b.QueryID = id
+					active = append(active, b)
+					continue
+				}
+				if markers[key+".verified"] {
 					return fmt.Errorf("inconsistent checkpoints for %s", id)
 				}
 				ready = append(ready, b)
@@ -105,6 +110,12 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 				b.attempt = attempt{QueryID: id}
 			} else if json.Unmarshal(data, &b.attempt) != nil || b.Number != n || b.QueryID != fmt.Sprintf("%s-%d", id, n) || b.Submitted.IsZero() {
 				return fmt.Errorf("invalid submission for %s", id)
+			}
+			if markers[fmt.Sprintf("%s.recovered-%d", key, n)] {
+				// Legacy IDs resolve as attempt zero but occupy the first marker.
+				b.Number = n
+				ready = append(ready, b)
+				continue
 			}
 			active = append(active, b)
 		}
@@ -153,8 +164,10 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 			}
 			switch decision {
 			case "complete":
-				if _, err = create(ctx, fs, b.key+".written", []byte(b.id)); err != nil {
-					return err
+				if !b.written {
+					if _, err = create(ctx, fs, b.key+".written", []byte(b.id)); err != nil {
+						return err
+					}
 				}
 				if _, err = create(ctx, fs, b.key+".verified", []byte(b.id)); err != nil {
 					return err
@@ -173,6 +186,16 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 		}
 	}
 	if len(ready) > 0 {
+		pending = true
+		selected := ready[:0]
+		for _, b := range ready {
+			if grant[b.marker(b.Number+1)] {
+				selected = append(selected, b)
+			}
+		}
+		ready = selected
+	}
+	if len(ready) > 0 {
 		if err := c.submitBackground(ctx, fs, d, ready); err != nil {
 			return err
 		}
@@ -180,7 +203,7 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 	if held != nil {
 		return held
 	}
-	if len(ready) > 0 || pending {
+	if pending {
 		return ErrPending
 	}
 	return nil

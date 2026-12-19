@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/viant/afs"
+	"github.com/viant/bqtail/shared"
 )
 
 func TestBackgroundRecovery(t *testing.T) {
@@ -63,7 +64,7 @@ func TestBackgroundAdvance(t *testing.T) {
 			inserts.Add(1)
 			assert.Equal(t, "1", q.Get("run_query_in_background"))
 			assert.Empty(t, q.Get("wait_end_of_query"))
-			assert.Equal(t, "bqtail_ingest", q.Get("workload"))
+			assert.Empty(t, q.Get("workload"))
 			assert.Equal(t, "1", q.Get("distributed_foreground_insert"))
 			assert.Contains(t, sql, literal(strings.TrimSuffix(strings.TrimSuffix(q.Get("query_id"), "-1"), "-2")))
 			if q.Get("query_id") == id+"-1" {
@@ -91,12 +92,14 @@ func TestBackgroundAdvance(t *testing.T) {
 	c, err := NewClient("test", "test")
 	require.NoError(t, err)
 	c.http = server.Client()
-	d := Destination{BackgroundInsert: true, Workload: "bqtail_ingest", Endpoint: server.URL, SourceBucket: "source-bucket", Target: "db.events", Cluster: "poc", ExpectedEngine: "Distributed", IngestionMode: "distributed_read", ImmutableNames: true, Columns: []Column{{Name: "id", Type: "UInt64"}}, Batch: Limits{MaxFiles: 100, MaxBytes: 1 << 30}, InsertSettings: Settings{MaxThreads: 4, MaxInsertThreads: 2, MaxMemoryUsage: 1 << 30, MaxExecutionTime: 60}}
+	d := Destination{BackgroundInsert: true, Endpoint: server.URL, SourceBucket: "source-bucket", Target: "db.events", Cluster: "poc", ExpectedEngine: "Distributed", IngestionMode: "distributed_read", ImmutableNames: true, Columns: []Column{{Name: "id", Type: "UInt64"}}, Batch: Limits{MaxFiles: 100, MaxBytes: 1 << 30}, InsertSettings: Settings{MaxThreads: 4, MaxInsertThreads: 2, MaxMemoryUsage: 1 << 30, MaxExecutionTime: 60}}
 	dirs := [][]Object{nil, {{URL: "gs://source-bucket/b/part.parquet", Bytes: 100}}}
 	for i := range 128 {
 		dirs[0] = append(dirs[0], Object{URL: fmt.Sprintf("gs://source-bucket/a/%03d.parquet", i), Bytes: 100})
 	}
-	advance := func() error { return c.Advance(ctx, fs, state, d, dirs) }
+	advance := func() error {
+		return c.Advance(ctx, fs, state, d, dirs, shared.ChunkGrant{state + "/0/000000.submitted": true, state + "/0/000001.submitted": true, state + "/1/000000.submitted": true, state + "/0/000001.submitted-2": true})
+	}
 	require.ErrorIs(t, advance(), ErrPending)
 	require.EqualValues(t, 3, inserts.Load())
 	require.ErrorIs(t, advance(), ErrPending)
@@ -107,4 +110,56 @@ func TestBackgroundAdvance(t *testing.T) {
 	require.NoError(t, advance())
 	require.EqualValues(t, 4, inserts.Load())
 	require.EqualValues(t, 3, checks.Load())
+}
+
+func TestBackgroundRecoveryGrant(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			ctx := context.Background()
+			state := "mem://localhost/" + t.Name()
+			fs := afs.New()
+			defer fs.Delete(ctx, state)
+			key, id := chunkKey(state+"/0", 0)
+			var inserts atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				switch {
+				case strings.HasPrefix(string(body), "SELECT engine_full"):
+					fmt.Fprint(w, "Distributed('poc', db, events, rand())")
+				case strings.HasPrefix(string(body), "SELECT engine"):
+					fmt.Fprint(w, "Distributed")
+				case strings.HasPrefix(string(body), "INSERT"):
+					inserts.Add(1)
+					assert.Equal(t, id+"-2", r.URL.Query().Get("query_id"))
+					assert.Empty(t, r.URL.Query().Get("workload"))
+					assert.Contains(t, string(body), literal(id))
+				default:
+					t.Errorf("unexpected SQL %s", body)
+				}
+			}))
+			defer server.Close()
+			c, err := NewClient("test", "test")
+			require.NoError(t, err)
+			c.http = server.Client()
+			d := Destination{BackgroundInsert: true, Endpoint: server.URL, SourceBucket: "source-bucket", Target: "db.events", Cluster: "poc", ExpectedEngine: "Distributed", IngestionMode: "distributed_read", ImmutableNames: true, Columns: []Column{{Name: "id", Type: "UInt64"}}, Batch: Limits{MaxFiles: 1, MaxBytes: 1000}, InsertSettings: Settings{MaxThreads: 4, MaxInsertThreads: 1, MaxMemoryUsage: 1 << 30, MaxExecutionTime: 60}}
+			dirs := [][]Object{{{URL: "gs://source-bucket/a/a.parquet", Bytes: 100}, {URL: "gs://source-bucket/a/b.parquet", Bytes: 100}}}
+			raw, err := json.Marshal(attempt{1, id + "-1", time.Now()})
+			require.NoError(t, err)
+			if legacy {
+				raw = []byte(id)
+			}
+			for suffix, data := range map[string][]byte{".submitted": raw, ".attempt-1.json": []byte("{}"), ".recovered-1": []byte(id)} {
+				ok, err := create(ctx, fs, key+suffix, data)
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			require.ErrorIs(t, c.Advance(ctx, fs, state, d, dirs, nil), ErrPending)
+			require.Zero(t, inserts.Load())
+			require.ErrorIs(t, c.Advance(ctx, fs, state, d, dirs, shared.ChunkGrant{key + ".submitted-2": true}), ErrPending)
+			require.EqualValues(t, 1, inserts.Load())
+			previous, err := fs.DownloadWithURL(ctx, key+".submitted")
+			require.NoError(t, err)
+			require.Equal(t, raw, previous)
+		})
+	}
 }

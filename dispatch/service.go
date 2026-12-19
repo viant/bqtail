@@ -328,6 +328,12 @@ func extractBatchDestProject(event astorage.Object) string {
 
 func (s *service) dispatchEvents(ctx context.Context, waitGroup *sync.WaitGroup, response *contract.Response, projectEvents *project.Events, batches project.ScheduleBatches) {
 	defer waitGroup.Done()
+	if projectEvents.ProjectID == shared.ClickHouseWindowPrefix && s.config.MaxConcurrentClickHouse > 0 {
+		if err := s.dispatchClickHouse(ctx, projectEvents.Items); err != nil && !isDispatchCancellation(ctx, err) {
+			response.AddError(err)
+		}
+		return
+	}
 	if projectEvents.ProjectID == shared.ClickHouseWindowPrefix {
 		for _, item := range projectEvents.Items {
 			if ctx.Err() != nil {
@@ -696,6 +702,42 @@ func (s *service) publishClickHouseWindow(ctx context.Context, obj astorage.Obje
 		}
 	}
 	err = s.fs.Upload(ctx, trigger, file.DefaultFileOsMode, strings.NewReader("."), generation)
+	if base.IsPreconditionFailed(err) {
+		return nil
+	}
+	return err
+}
+
+func (s *service) prepareClickHouseWindow(ctx context.Context, r *release) (bool, error) {
+	obj := r.obj
+	trigger := url.Join("gs://"+s.config.TriggerBucket, s.config.BatchPrefix, obj.Name())
+	generation := option.NewGeneration(true, 0)
+	current, err := s.fs.Object(ctx, trigger, option.NewObjectKind(true), generation)
+	if err != nil && !base.IsNotFoundError(err) {
+		return false, err
+	}
+	if err == nil {
+		if time.Since(current.ModTime()) < s.interval(r.pending) {
+			return false, nil
+		}
+		// Refresh stale delivery without overwriting a trigger that another dispatcher just published.
+		if generation.Generation <= 0 {
+			return false, fmt.Errorf("could not read generation of ClickHouse trigger %s", trigger)
+		}
+	}
+	r.trigger, r.generation = trigger, generation
+	return true, nil
+}
+func (s *service) publishBackgroundWindow(ctx context.Context, r *release) error {
+	var err error
+	body := []byte(".")
+	if r.pending {
+		body, err = json.Marshal(r.grant)
+		if err != nil {
+			return err
+		}
+	}
+	err = s.fs.Upload(ctx, r.trigger, file.DefaultFileOsMode, bytes.NewReader(body), r.generation)
 	if base.IsPreconditionFailed(err) {
 		return nil
 	}

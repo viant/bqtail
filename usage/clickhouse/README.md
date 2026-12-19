@@ -231,11 +231,25 @@ Request.ClickHouse. Keep root Async enabled.
 ```yaml
 IngestionMode: distributed_read
 BackgroundInsert: true
-Workload: bqtail_ingest  # optional ClickHouse workload, INSERT only
+MaxChunksPerPass: 8
 ```
 
-Each invocation sends eligible chunks in parallel, without an application
-queue or polling loop. A submission has a 10 s HTTP timeout. A successful
+Enable BqDispatch first. MaxConcurrentClickHouse defaults to 0, which
+disables budget allocation. Example dispatcher settings (separate from the rule)
+
+```yaml
+MaxConcurrentClickHouse: 32
+ClickHouseRepublishInSec: 60
+```
+
+Choose the concurrency limit based on available memory. Leave Workload unset.
+BqDispatch reserves capacity in storage and prioritizes older windows.
+The default per-pass cap is 8. Pending windows can still check completion
+with zero new submissions. The default republish interval is 60 seconds
+for pending background work, subject to dispatcher scheduling.
+
+Each invocation submits granted chunks in parallel and returns without
+polling for completion. A submission has a 10 s HTTP timeout. A successful
 submission leaves the workflow pending. The trigger can complete while the
 durable window remains for BqDispatch. On subsequent passes BqTail checks
 system.processes and system.query_log across replicas, up to 128 attempts
@@ -252,12 +266,16 @@ for quota or concurrency rejection can create another attempt. Transport
 errors stay pending. Execution exceptions, persistent mismatches and
 missing evidence after ten minutes require reconciliation. Keep sources
 and markers, inspect all shards by batch ID and query ID before recovery.
-Never replay by deleting a claim. Existing frozen synchronous workflows
-continue their previous verification and recovery behavior.
+Never replay by deleting a claim.
+An eligible frozen flow can adopt BackgroundInsert from its live rule.
+Its source files, chunk boundaries, schema and destination stay frozen.
+Legacy submissions use the original batch ID for query log lookup.
 
-**Rollout blocked pending workload and counter validation.** On a local
-26.11.22.26 server with one workload slot, a second background HTTP POST
-waited about 3 s for admission. A Distributed INSERT from numbers(3) logged
-3 read and 6 written for 3 stored rows. Validate the actual s3Cluster topology
-and counter semantics before enabling. A saturated workload can exceed the
-submit timeout even though execution is detached after admission.
+For a held chunk, inspect with `go run ./cmd/chreconcile -chunk gs://.../destination/0/000000`
+using the local clickhouse-client configuration. Adding `-apply` deletes the
+batch from the shards and allows a new attempt. Check the cluster, batch
+and retained source files before authorizing this destructive operation.
+
+Validate query log counters on the intended topology before rollout.
+Some local Distributed writes double count written rows. A saturated
+ClickHouse workload can also delay admission beyond the HTTP timeout.
