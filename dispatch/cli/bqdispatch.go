@@ -67,6 +67,9 @@ func main() {
 	// that window and returns; the process then exits. When unset, the process
 	// runs forever (until SIGTERM), restarting Dispatch on errors.
 	timeoutSet := os.Getenv("FUNCTION_TIMEOUT_SEC") != ""
+	if !timeoutSet {
+		ctx = dispatch.WithIndependentClickHouse(ctx)
+	}
 
 	go func() {
 		defer stop() // cancels root ctx so main's <-ctx.Done() fires when we return

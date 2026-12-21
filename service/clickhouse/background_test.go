@@ -83,6 +83,12 @@ func TestBackgroundAdvance(t *testing.T) {
 			assert.Contains(t, sql, "system.processes")
 			assert.NotContains(t, sql, "_source_path")
 			n := checks.Add(1)
+			if n <= 2 {
+				w.Header().Set("X-ClickHouse-Exception-Code", []string{"497", "201"}[n-1])
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			n -= 2
 			rows := []backgroundResult{}
 			if n == 2 {
 				rows = []backgroundResult{{ID: id + "-1", Initial: 1, State: "QueryFinish", ReadRows: 200, WrittenRows: 200, Files: 100}, {ID: second + "-1", Initial: 1, State: "ExceptionBeforeStart", Code: 201}, {ID: third + "-1", Running: 1}}
@@ -110,6 +116,9 @@ func TestBackgroundAdvance(t *testing.T) {
 	}
 	require.ErrorIs(t, advance(), ErrPending)
 	require.EqualValues(t, 3, inserts.Load())
+	require.ErrorContains(t, advance(), `exception "497"`)
+	require.ErrorIs(t, advance(), ErrPending) // status 201, no new attempt
+	require.EqualValues(t, 3, inserts.Load())
 	require.ErrorIs(t, advance(), ErrPending)
 	require.EqualValues(t, 3, inserts.Load())
 	require.ErrorIs(t, advance(), ErrPending)
@@ -117,7 +126,7 @@ func TestBackgroundAdvance(t *testing.T) {
 	require.NoError(t, advance())
 	require.NoError(t, advance())
 	require.EqualValues(t, 4, inserts.Load())
-	require.EqualValues(t, 3, checks.Load())
+	require.EqualValues(t, 5, checks.Load())
 }
 
 // The memory backend returns plain text for a create-only conflict.
@@ -184,9 +193,12 @@ func TestBackgroundLegacyRetryAndManualClearance(t *testing.T) {
 			advance := func(g shared.ChunkGrant) error { return c.Advance(ctx, fs, state, d, dirs, g) }
 			grant := shared.ChunkGrant{key + ".submitted-2": true}
 			if manual {
-				require.ErrorContains(t, advance(nil), "requires reconciliation")
+				require.ErrorIs(t, advance(nil), ErrPending)
+				reason, err := fs.DownloadWithURL(ctx, key+".failed")
+				require.NoError(t, err)
+				require.Equal(t, "possible partial write", string(reason))
 				put(".recovered-1")
-				require.ErrorContains(t, advance(grant), "requires reconciliation")
+				require.ErrorIs(t, advance(grant), ErrPending)
 				require.NoError(t, fs.Delete(ctx, key+".failed"))
 			}
 			require.ErrorIs(t, advance(nil), ErrPending)

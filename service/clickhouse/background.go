@@ -47,7 +47,6 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 		return errors.New("expected a background load with sources")
 	}
 	var ready, active []backgroundChunk
-	var held error
 	pending := false
 	for i, objects := range dirs {
 		if len(objects) == 0 {
@@ -78,7 +77,7 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 			key, id := chunkKey(dir, j)
 			b := backgroundChunk{key: key, id: id, prefix: m.Prefix, names: ch.Names, written: markers[key+".written"]}
 			if markers[key+".failed"] {
-				held = fmt.Errorf("batch %s requires reconciliation at %s", id, key)
+				pending = true
 				continue
 			}
 			if b.written && markers[key+".verified"] {
@@ -124,6 +123,11 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 		active = active[len(group):]
 		results, err := c.backgroundStatus(ctx, d, group)
 		if err != nil {
+			// A rejected lookup says nothing about the INSERT. Let dispatch revisit it.
+			var rejection *queryRejection
+			if errors.As(err, &rejection) && rejection.code == "201" {
+				return ErrPending
+			}
 			return err
 		}
 		for _, b := range group {
@@ -177,10 +181,14 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 				}
 				ready = append(ready, b)
 			default:
-				if _, err = create(ctx, fs, b.key+".failed", []byte(decision)); err != nil {
+				created, err := create(ctx, fs, b.key+".failed", []byte(decision))
+				if err != nil {
 					return err
 				}
-				held = fmt.Errorf("query %s requires reconciliation: %s", b.QueryID, decision)
+				if created {
+					log.Printf("query %s requires reconciliation at %s: %s", b.QueryID, b.key, decision)
+				}
+				pending = true
 			}
 		}
 	}
@@ -198,9 +206,6 @@ func (c *Client) Advance(ctx context.Context, fs afs.Service, state string, d De
 		if err := c.submitBackground(ctx, fs, d, ready); err != nil {
 			return err
 		}
-	}
-	if held != nil {
-		return held
 	}
 	if pending {
 		return ErrPending
