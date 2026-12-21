@@ -332,21 +332,54 @@ func (s *service) dispatchBackground(ctx context.Context, queue []storage.Object
 	if len(reserved) < limit {
 		sort.SliceStable(queue, func(i, j int) bool { return queue[i].ModTime().Before(queue[j].ModTime()) })
 	}
-	var windows []*release
-	for _, obj := range queue {
+	var windows, waiting []*release
+	held := 0
+	for i, obj := range queue {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		flow := flowName(obj)
-		r := owners[flow]
+		r := owners[flowName(obj)]
+		if r == nil && len(waiting) == 0 && len(reserved) < limit {
+			// Avoid speculative reads on ordinary refills. After two held
+			// flows, use full batches even if only one slot is free.
+			const maxBatch = 12
+			size := min(maxBatch, limit-len(reserved))
+			if held >= 2 {
+				size = maxBatch
+			}
+			var batch errgroup.Group
+			batch.SetLimit(maxBatch)
+			for _, candidate := range queue[i:] {
+				flow := flowName(candidate)
+				if owners[flow] != nil {
+					continue
+				}
+				next := &release{state: url.Join(root, flow), obj: candidate}
+				waiting = append(waiting, next)
+				batch.Go(func() error { next.err = s.inspectFlow(ctx, next); return nil })
+				if len(waiting) == size {
+					break
+				}
+			}
+			batch.Wait()
+		}
 		if r == nil {
+			if len(waiting) == 0 {
+				continue
+			}
+			// Consume in queue order, interleaved with existing owners.
+			r, waiting = waiting[0], waiting[1:]
+			if r.err != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", r.state, r.err))
+				continue
+			}
 			if len(reserved) >= limit {
 				continue
 			}
-			r = &release{state: url.Join(root, flow), obj: obj}
-			if err := s.inspectFlow(ctx, r); err != nil {
-				failures = append(failures, fmt.Errorf("%s: %w", r.state, err))
-				continue
+			if r.held && !r.pending {
+				held++
+			} else {
+				held = 0
 			}
 			r.apply(reserved)
 		}

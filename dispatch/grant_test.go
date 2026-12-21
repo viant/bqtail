@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -379,6 +380,7 @@ func TestReservationPassCost(t *testing.T) {
 			slots[key(limit+2)+".submitted"] = true
 			cycle()
 			t.Logf("flows=%d calls [due, fresh, refill past held, next refill]=%v", n, counts)
+			require.Equal(t, []int64{67, 34, 42, 46}, counts)
 			if baseline == nil {
 				baseline = counts
 			}
@@ -429,4 +431,98 @@ func TestBootstrapAndRetryGrant(t *testing.T) {
 	data, err := fs.DownloadWithURL(ctx, local(trigger+items[2].Name()))
 	require.NoError(t, err)
 	require.JSONEq(t, fmt.Sprintf(`{"%s.submitted-2":true}`, key), string(data))
+}
+
+// Virtual time keeps concurrent descriptor reads in flight together. Only
+// overlap and the resulting grants are asserted, never elapsed time.
+type waitingStore struct {
+	*grantFS
+	inFlight, peak, reads atomic.Int32
+}
+
+func (f *waitingStore) List(ctx context.Context, u string, opts ...storage.Option) ([]storage.Object, error) {
+	if strings.HasSuffix(u, "/background") {
+		f.reads.Add(1)
+		n := f.inFlight.Add(1)
+		defer f.inFlight.Add(-1)
+		for old := f.peak.Load(); old < n && !f.peak.CompareAndSwap(old, n); old = f.peak.Load() {
+		}
+		if strings.HasSuffix(u, "/flow-0/background") {
+			time.Sleep(2 * time.Second) // The oldest candidate completes last.
+		} else {
+			time.Sleep(time.Second)
+		}
+	}
+	return f.grantFS.List(ctx, u, opts...)
+}
+
+func TestWaitingFlowBatches(t *testing.T) {
+	for _, tc := range []struct {
+		name                                      string
+		held, free, chunks, eligible, reads, peak int
+	}{
+		{"held prefix", 25, 1, 1, 1, 26, 12},
+		{"oldest first", 0, 3, 1, 6, 3, 3},
+		{"full mid batch", 0, 3, 2, 6, 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				fs := &waitingStore{grantFS: &grantFS{Service: afs.New(), versions: map[string]int64{}}}
+				cfg := &Config{MaxConcurrentClickHouse: tc.free}
+				cfg.AsyncTaskURL = "mem://localhost/" + t.Name()
+				cfg.TriggerBucket = "triggers"
+				cfg.BatchPrefix = t.Name()
+				defer fs.Delete(ctx, cfg.AsyncTaskURL)
+				defer fs.Delete(ctx, "mem://localhost/triggers/"+t.Name())
+				root := cfg.AsyncTaskURL + "/clickhouse-state/"
+				put := func(u, v string) { require.NoError(t, fs.Upload(ctx, u, 0644, strings.NewReader(v))) }
+				put(root+"budget.json", "{}")
+				items := make([]storage.Object, tc.held+tc.eligible)
+				want := shared.ChunkGrant{}
+				for i := range items {
+					flow := fmt.Sprintf("flow-%d", i)
+					name := "clickhouse@" + flow + "_0.win"
+					items[len(items)-1-i] = object.New(cfg.AsyncTaskURL+"/"+name, file.NewInfo(name, 1, 0644, time.Unix(int64(i+1), 0), false, nil), nil)
+					put(root+flow+"/background/destination.json", fmt.Sprintf(`{"Counts":[%d]}`, tc.chunks))
+					dir := root + flow + "/destination/0/"
+					put(dir+"manifest.json", "{}")
+					if i < tc.held {
+						put(dir+"000000.submitted", "claim")
+						put(dir+"000000.failed", "held")
+						continue
+					}
+					for j := 0; j < tc.chunks && len(want) < tc.free; j++ {
+						want[fmt.Sprintf("%s%06d.submitted", dir, j)] = true
+					}
+				}
+				fs.calls.Store(0)
+				require.NoError(t, (&service{config: cfg, fs: fs}).dispatchClickHouse(ctx, items))
+				t.Logf("calls=%d descriptor reads=%d peak=%d", fs.calls.Load(), fs.reads.Load(), fs.peak.Load())
+				require.EqualValues(t, tc.peak, fs.peak.Load())
+				require.EqualValues(t, tc.reads, fs.reads.Load())
+				raw, err := fs.DownloadWithURL(ctx, root+"budget.json")
+				require.NoError(t, err)
+				var got shared.ChunkGrant
+				require.NoError(t, json.Unmarshal(raw, &got))
+				require.Equal(t, want, got)
+				published := shared.ChunkGrant{}
+				for _, obj := range items {
+					trigger := "gs://triggers/" + t.Name() + "/" + obj.Name()
+					if fs.versions[trigger] == 0 {
+						continue
+					}
+					raw, err := fs.DownloadWithURL(ctx, local(trigger))
+					require.NoError(t, err)
+					var grant shared.ChunkGrant
+					require.NoError(t, json.Unmarshal(raw, &grant))
+					require.NotEmpty(t, grant)
+					for key := range grant {
+						published[key] = true
+					}
+				}
+				require.Equal(t, want, published)
+			})
+		})
+	}
 }
