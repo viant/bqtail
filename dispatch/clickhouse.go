@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
-	"sync"
+
 	"time"
 
 	"github.com/viant/afs/file"
@@ -21,15 +22,19 @@ import (
 )
 
 type release struct {
-	obj         storage.Object
-	state       string
-	descriptors []storage.Object
-	trigger     string
-	generation  *option.Generation
-	pending     bool
-	max         int
-	ready       []string
-	grant       shared.ChunkGrant
+	slots        []string
+	changes      shared.ChunkGrant
+	active, held bool
+	err          error
+	obj          storage.Object
+	state        string
+	descriptors  []storage.Object
+	trigger      string
+	generation   *option.Generation
+	pending      bool
+	max          int
+	ready        []string
+	grant        shared.ChunkGrant
 }
 
 func (s *service) interval(pending bool) time.Duration {
@@ -67,14 +72,7 @@ func (s *service) budget(ctx context.Context, location string) (shared.ChunkGran
 	return reserved, gen, nil
 }
 
-// Descriptor discovery is independent of the budget. Ordinary windows
-// publish even when the background inventory or its conditional write fails.
 func (s *service) describeWindow(ctx context.Context, r *release) error {
-	name := strings.TrimPrefix(r.obj.Name(), shared.ClickHouseWindowPrefix)
-	if !strings.HasPrefix(name, "flow-") || !strings.HasSuffix(name, "_0.win") {
-		return nil
-	}
-	r.state = url.Join(s.config.AsyncTaskURL, "clickhouse-state", strings.TrimSuffix(name, "_0.win"))
 	loads, err := s.fs.List(ctx, r.state+"/background")
 	if base.IsNotFoundError(err) {
 		return nil
@@ -126,6 +124,7 @@ func (s *service) inventory(ctx context.Context, r *release, reserved shared.Chu
 				current := shared.Submission(key, max(1, n))
 				next := shared.Submission(key, n+1)
 				if markers[key+".verified"] || markers[key+".failed"] {
+					r.held = r.held || markers[key+".failed"]
 					reserved[current] = false
 					reserved[next] = false
 					continue
@@ -152,6 +151,7 @@ func (s *service) inventory(ctx context.Context, r *release, reserved shared.Chu
 					reserved[current] = false
 					r.ready = append(r.ready, next)
 				} else {
+					r.active = true
 					reserved[current] = true
 				}
 			}
@@ -160,10 +160,230 @@ func (s *service) inventory(ctx context.Context, r *release, reserved shared.Chu
 	return nil
 }
 
-func allocate(windows []*release, reserved shared.ChunkGrant, limit int) {
-	sort.SliceStable(windows, func(i, j int) bool { return windows[i].obj.ModTime().Before(windows[j].obj.ModTime()) })
-	for _, r := range windows {
-		if !r.pending {
+// Inspect only owners of outstanding grants and the oldest candidates needed
+// for new grants. A missing claim never invalidates an issued grant.
+func (s *service) inspectFlow(ctx context.Context, r *release) error {
+	r.changes = shared.ChunkGrant{}
+	if len(r.slots) > 0 {
+		done, err := s.fs.Exists(ctx, r.state+"/done", option.NewObjectKind(true))
+		if err != nil {
+			return err
+		}
+		for _, marker := range r.slots {
+			if done {
+				r.changes[marker] = false
+				continue
+			}
+			key, _, _ := strings.Cut(marker, ".submitted")
+			for _, suffix := range []string{".verified", ".failed"} {
+				ok, err := s.fs.Exists(ctx, key+suffix, option.NewObjectKind(true))
+				if err != nil {
+					return err
+				}
+				if ok {
+					r.changes[marker] = false
+					break
+				}
+			}
+		}
+		if done || r.obj == nil {
+			return nil
+		}
+		// A young trigger can still release terminal slots above. Defer the
+		// heavier retry and unconsumed grant checks until we can notify BqTail.
+		r.pending = true
+		eligible, err := s.prepareClickHouseWindow(ctx, r)
+		r.pending = false
+		if err != nil || !eligible {
+			return err
+		}
+	}
+	if err := s.describeWindow(ctx, r); err != nil {
+		return err
+	}
+	if len(r.descriptors) == 0 {
+		if len(r.slots) > 0 {
+			return fmt.Errorf("missing background descriptor for %s", r.state)
+		}
+		return s.publishClickHouseWindow(ctx, r.obj)
+	}
+	if err := s.inventory(ctx, r, r.changes); err != nil {
+		return err
+	}
+	if !r.pending {
+		// A completed load may still have follow-up actions to finish.
+		if !r.held {
+			return s.publishClickHouseWindow(ctx, r.obj)
+		}
+		return nil
+	}
+	if len(r.slots) == 0 {
+		ok, err := s.prepareClickHouseWindow(ctx, r)
+		if err != nil || !ok {
+			r.pending = false
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *release) apply(reserved shared.ChunkGrant) {
+	for key, active := range r.changes {
+		if active {
+			reserved[key] = true
+		} else {
+			delete(reserved, key)
+		}
+	}
+}
+
+func flowName(obj storage.Object) string {
+	name := strings.TrimPrefix(obj.Name(), shared.ClickHouseWindowPrefix)
+	if !strings.HasPrefix(name, "flow-") || !strings.HasSuffix(name, "_0.win") {
+		return ""
+	}
+	return strings.TrimSuffix(name, "_0.win")
+}
+
+func (s *service) dispatchClickHouse(ctx context.Context, items []storage.Object) error {
+	var queue []storage.Object
+	failures := make([]error, len(items))
+	var intake errgroup.Group
+	intake.SetLimit(12)
+	for i, obj := range items {
+		due, err := dueWindow(obj, time.Now())
+		if err != nil {
+			failures[i] = fmt.Errorf("%s: %w", obj.Name(), err)
+			continue
+		}
+		if due == nil {
+			continue
+		}
+		if flowName(obj) != "" {
+			queue = append(queue, obj)
+			continue
+		}
+		// Intake windows run before a frozen flow or descriptor exists.
+		intake.Go(func() error {
+			if err := s.publishClickHouseWindow(ctx, obj); err != nil {
+				failures[i] = fmt.Errorf("%s: %w", obj.Name(), err)
+			}
+			return nil
+		})
+	}
+	intake.Wait()
+	if len(queue) > 0 {
+		failures = append(failures, s.dispatchBackground(ctx, queue))
+	}
+	return errors.Join(failures...)
+}
+
+func (s *service) dispatchBackground(ctx context.Context, queue []storage.Object) (result error) {
+	var failures []error
+	defer func() { result = errors.Join(append(failures, result)...) }()
+	root := url.Join(s.config.AsyncTaskURL, "clickhouse-state")
+	location := url.Join(root, "budget.json")
+	reserved, gen, err := s.budget(ctx, location)
+	if err != nil {
+		return err
+	}
+	before := maps.Clone(reserved)
+	owners := map[string]*release{}
+	for marker := range reserved {
+		flow, _, _ := strings.Cut(strings.TrimPrefix(marker, root+"/"), "/")
+		if owners[flow] == nil {
+			owners[flow] = &release{state: url.Join(root, flow)}
+		}
+		owners[flow].slots = append(owners[flow].slots, marker)
+	}
+
+	// Without a budget, account for legacy submissions before granting any work.
+	// Restarts with a saved budget inspect only the flows that own its slots.
+	bootstrap := gen.Generation == 0
+	for _, obj := range queue {
+		flow := flowName(obj)
+		if bootstrap {
+			owners[flow] = &release{state: url.Join(root, flow)}
+		}
+		if r := owners[flow]; r != nil {
+			r.obj = obj
+		}
+	}
+	var group errgroup.Group
+	group.SetLimit(12)
+	for _, r := range owners {
+		group.Go(func() error { r.err = s.inspectFlow(ctx, r); return nil })
+	}
+	group.Wait()
+	for _, r := range owners {
+		if r.err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", r.state, r.err))
+			continue
+		}
+		r.apply(reserved)
+	}
+	// A partial first inventory could hide an unresolved legacy submission.
+	// Once initialized, the saved budget fences even an unreadable owner.
+	if bootstrap && len(failures) > 0 {
+		return nil // the deferred join reports all inventory errors
+	}
+	limit := s.config.MaxConcurrentClickHouse
+	// With a full budget we only reissue existing grants and verification triggers.
+	if len(reserved) < limit {
+		sort.SliceStable(queue, func(i, j int) bool { return queue[i].ModTime().Before(queue[j].ModTime()) })
+	}
+	var windows, waiting []*release
+	held := 0
+	for i, obj := range queue {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		r := owners[flowName(obj)]
+		if r == nil && len(waiting) == 0 && len(reserved) < limit {
+			// Avoid speculative reads on ordinary refills. After two held
+			// flows, use full batches even if only one slot is free.
+			const maxBatch = 12
+			size := min(maxBatch, limit-len(reserved))
+			if held >= 2 {
+				size = maxBatch
+			}
+			var batch errgroup.Group
+			batch.SetLimit(maxBatch)
+			for _, candidate := range queue[i:] {
+				flow := flowName(candidate)
+				if owners[flow] != nil {
+					continue
+				}
+				next := &release{state: url.Join(root, flow), obj: candidate}
+				waiting = append(waiting, next)
+				batch.Go(func() error { next.err = s.inspectFlow(ctx, next); return nil })
+				if len(waiting) == size {
+					break
+				}
+			}
+			batch.Wait()
+		}
+		if r == nil {
+			if len(waiting) == 0 {
+				continue
+			}
+			// Consume in queue order, interleaved with existing owners.
+			r, waiting = waiting[0], waiting[1:]
+			if r.err != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", r.state, r.err))
+				continue
+			}
+			if len(reserved) >= limit {
+				continue
+			}
+			if r.held && !r.pending {
+				held++
+			} else {
+				held = 0
+			}
+			r.apply(reserved)
+		}
+		if r.err != nil || !r.pending {
 			continue
 		}
 		r.grant = shared.ChunkGrant{}
@@ -179,144 +399,25 @@ func allocate(windows []*release, reserved shared.ChunkGrant, limit int) {
 			reserved[key] = true
 			r.grant[key] = true
 		}
-	}
-}
-
-func (s *service) dispatchClickHouse(ctx context.Context, items []storage.Object) error {
-	var pending []*release
-	var mu sync.Mutex
-	var failures []error
-	var discovery errgroup.Group
-	discovery.SetLimit(12)
-	for _, obj := range items {
-		discovery.Go(func() error {
-			due, err := dueWindow(obj, time.Now())
-			if err == nil && due == nil {
-				return nil
-			}
-			r := &release{obj: obj}
-			if err == nil {
-				err = s.describeWindow(ctx, r)
-			}
-			if err == nil && len(r.descriptors) == 0 {
-				err = s.publishClickHouseWindow(ctx, obj)
-				if err == nil {
-					return nil
-				}
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				failures = append(failures, fmt.Errorf("%s: %w", obj.Name(), err))
-			} else {
-				pending = append(pending, r)
-			}
-			return nil
-		})
-	}
-	discovery.Wait()
-	if len(pending) > 0 {
-		failures = append(failures, s.dispatchBackground(ctx, items, pending))
-	}
-	return errors.Join(failures...)
-}
-
-func (s *service) dispatchBackground(ctx context.Context, items []storage.Object, pending []*release) (result error) {
-	var failures []error
-	defer func() { result = errors.Join(append(failures, result)...) }()
-	location := url.Join(s.config.AsyncTaskURL, "clickhouse-state", "budget.json")
-	reserved, gen, err := s.budget(ctx, location)
-	if err != nil {
-		return err
-	}
-	// A completed flow removes its .win before the next cycle. Retire its
-	// reservations only with positive evidence, never from a missing listing.
-	flows := map[string]bool{}
-	for _, item := range items {
-		flows[strings.TrimSuffix(strings.TrimPrefix(item.Name(), shared.ClickHouseWindowPrefix), "_0.win")] = true
-	}
-	done := map[string]bool{}
-	for marker := range reserved {
-		rel := strings.TrimPrefix(marker, strings.TrimSuffix(s.config.AsyncTaskURL, "/")+"/clickhouse-state/")
-		flow, _, _ := strings.Cut(rel, "/")
-		if flows[flow] {
-			continue
-		}
-		// Validation can end a flow before it consumes any grants.
-		if _, checked := done[flow]; !checked {
-			ok, e := s.fs.Exists(ctx, url.Join(s.config.AsyncTaskURL, "clickhouse-state", flow, "done"), option.NewObjectKind(true))
-			if e != nil {
-				failures = append(failures, fmt.Errorf("%s: %w", flow, e))
-			}
-			done[flow] = ok && e == nil
-		}
-		if done[flow] {
-			delete(reserved, marker)
-			continue
-		}
-		key, _, _ := strings.Cut(marker, ".submitted")
-		for _, suffix := range []string{".verified", ".failed"} {
-			ok, e := s.fs.Exists(ctx, key+suffix, option.NewObjectKind(true))
-			if e != nil {
-				failures = append(failures, fmt.Errorf("%s: %w", marker, e))
-				break
-			}
-			if ok {
-				delete(reserved, marker)
-				break
-			}
+		if len(r.grant) > 0 || r.active {
+			windows = append(windows, r)
 		}
 	}
-	var windows []*release
-	var mu sync.Mutex
-	var group errgroup.Group
-	group.SetLimit(12)
-	for _, r := range pending {
-		group.Go(func() error {
-			changes := shared.ChunkGrant{}
-			e := s.inventory(ctx, r, changes)
-			eligible := false
-			if e == nil {
-				eligible, e = s.prepareClickHouseWindow(ctx, r)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if e != nil {
-				failures = append(failures, fmt.Errorf("%s: %w", r.obj.Name(), e))
-				return nil
-			}
-			for key, active := range changes {
-				if active {
-					reserved[key] = true
-				} else {
-					delete(reserved, key)
-				}
-			}
-			if eligible {
-				windows = append(windows, r)
-			}
-			return nil
-		})
-	}
-	group.Wait()
-	if len(windows) == 0 {
+	if len(windows) == 0 && maps.Equal(before, reserved) && !bootstrap {
 		return nil
 	}
-	allocate(windows, reserved, s.config.MaxConcurrentClickHouse)
-	if len(reserved) > 0 || gen.Generation != 0 {
-		body, e := json.Marshal(reserved)
-		if e != nil {
-			return e
-		}
-		// Write the complete allocation before publishing any trigger. On
-		// conflict let the winning cycle publish, never use a stale snapshot.
-		e = s.fs.Upload(ctx, location, file.DefaultFileOsMode, bytes.NewReader(body), gen)
-		if base.IsPreconditionFailed(e) {
-			return nil
-		}
-		if e != nil {
-			return e
-		}
+	body, e := json.Marshal(reserved)
+	if e != nil {
+		return e
+	}
+	// Write the complete allocation before publishing any trigger. On
+	// conflict let the winning cycle publish, never use a stale snapshot.
+	e = s.fs.Upload(ctx, location, file.DefaultFileOsMode, bytes.NewReader(body), gen)
+	if base.IsPreconditionFailed(e) {
+		return nil
+	}
+	if e != nil {
+		return e
 	}
 	for _, r := range windows {
 		if err = s.publishBackgroundWindow(ctx, r); err != nil {
