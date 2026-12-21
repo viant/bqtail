@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -189,6 +190,14 @@ func (s *service) dispatch(ctx context.Context, response *contract.Response) err
 	return dispatchContextErr(ctx)
 }
 
+type clickHousePassKey struct{}
+
+// WithIndependentClickHouse gives the continuous CLI one in-flight pass
+// across cycles and Dispatch restarts. Request-scoped callers still wait.
+func WithIndependentClickHouse(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clickHousePassKey{}, new(atomic.Bool))
+}
+
 func (s *service) dispatchCycle(ctx context.Context, response *contract.Response) error {
 	registry, err := s.listProjectEvents(ctx)
 	if err != nil {
@@ -203,8 +212,21 @@ func (s *service) dispatchCycle(ctx context.Context, response *contract.Response
 	listed := time.Now()
 	groups := registry.Events()
 	var work sync.WaitGroup
+	busy, _ := ctx.Value(clickHousePassKey{}).(*atomic.Bool)
 	for _, events := range groups {
 		fmt.Printf("Processing: %v:%v %v\n", events.Region, events.ProjectID, len(events.Items))
+		if busy != nil && events.ProjectID == shared.ClickHouseWindowPrefix && s.config.MaxConcurrentClickHouse > 0 {
+			// A busy pass owns its snapshot. The next cycle lists fresh windows.
+			if busy.CompareAndSwap(false, true) {
+				go func() {
+					defer busy.Store(false)
+					if err := s.dispatchClickHouse(ctx, events.Items); err != nil && !isDispatchCancellation(ctx, err) {
+						fmt.Printf("ClickHouse dispatch failed: %v\n", err)
+					}
+				}()
+			}
+			continue
+		}
 		work.Add(1)
 		go s.dispatchEvents(ctx, &work, response, events, registry.ScheduleBatches)
 	}

@@ -21,6 +21,11 @@ import (
 	"cloud.google.com/go/compute/metadata"
 )
 
+type queryRejection struct {
+	error
+	code string
+}
+
 type Client struct {
 	http          *http.Client
 	user, pass    string
@@ -228,7 +233,8 @@ func (c *Client) queryWithLimit(ctx context.Context, d Destination, id, query st
 		return "", fmt.Errorf("incomplete ClickHouse acknowledgement for query %s", id)
 	}
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-ClickHouse-Exception-Code") != "" {
-		return "", fmt.Errorf("ClickHouse rejected query %s (HTTP %d, exception %q)", id, resp.StatusCode, resp.Header.Get("X-ClickHouse-Exception-Code"))
+		code := resp.Header.Get("X-ClickHouse-Exception-Code")
+		return "", &queryRejection{fmt.Errorf("ClickHouse rejected query %s (HTTP %d, exception %q)", id, resp.StatusCode, code), code}
 	}
 	return string(body), nil
 }

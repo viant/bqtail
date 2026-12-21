@@ -210,3 +210,49 @@ func TestDispatchPollInterval(t *testing.T) {
 		})
 	}
 }
+
+type blockedClickHouseStore struct {
+	*dispatchStorage
+	releaseCH chan struct{}
+	passes    chan struct{}
+}
+
+func (f *blockedClickHouseStore) List(ctx context.Context, u string, opts ...storage.Option) ([]storage.Object, error) {
+	if !strings.HasSuffix(u, "/background") {
+		return f.dispatchStorage.List(ctx, u, opts...)
+	}
+	f.passes <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-f.releaseCH:
+		return nil, errors.New("ClickHouse storage unavailable")
+	}
+}
+
+func TestContinuousClickHouseDoesNotBlockBigQuery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := &blockedClickHouseStore{&dispatchStorage{}, make(chan struct{}), make(chan struct{}, 3)}
+		fs.add("project:table_1.win", time.Unix(1, 0))
+		fs.add("clickhouse@flow-test_0.win", time.Unix(1, 0))
+		s := &service{fs: fs, config: &Config{MaxConcurrentClickHouse: 32}}
+		s.config.AsyncTaskURL = "gs://dispatch/Tasks"
+		s.config.TriggerBucket = "trigger"
+		ctx := WithIndependentClickHouse(t.Context())
+		cycle := func() {
+			res := contract.NewResponse()
+			require.NoError(t, s.dispatchCycle(ctx, res))
+			synctest.Wait()
+			require.Empty(t, res.Errors)
+			require.Len(t, res.Batched, 1)
+		}
+		cycle()
+		cycle()
+		require.Len(t, fs.passes, 1)
+		close(fs.releaseCH)
+		synctest.Wait()
+		cycle()
+		require.Len(t, fs.passes, 2)
+		require.Len(t, fs.copied, 3)
+	})
+}
