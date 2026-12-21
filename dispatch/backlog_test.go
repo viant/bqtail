@@ -217,6 +217,10 @@ type blockedClickHouseStore struct {
 	passes    chan struct{}
 }
 
+func (f *blockedClickHouseStore) Object(context.Context, string, ...storage.Option) (storage.Object, error) {
+	return nil, &googleapi.Error{Code: 404}
+}
+
 func (f *blockedClickHouseStore) List(ctx context.Context, u string, opts ...storage.Option) ([]storage.Object, error) {
 	if !strings.HasSuffix(u, "/background") {
 		return f.dispatchStorage.List(ctx, u, opts...)
